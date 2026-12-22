@@ -472,6 +472,7 @@ struct ProductAcc {
     file_last_fallback: Option<u64>,
     observed_at: Option<i64>,
     quota: Option<QuotaSnapshot>,
+    file_quota: Option<QuotaSnapshot>,
     message_ids: HashSet<String>,
     saw_event: bool,
     /// A token total was present, including an explicit 0.
@@ -490,6 +491,7 @@ impl ProductAcc {
             file_last_fallback: None,
             observed_at: None,
             quota: None,
+            file_quota: None,
             message_ids: HashSet::new(),
             saw_event: false,
             saw_token_measurement: false,
@@ -546,21 +548,29 @@ impl ProductAcc {
         }
         self.file_total = None;
         self.file_last_fallback = None;
+        // Files are newest first. Keep the first on ties, including two unknown dates.
+        if let Some(snapshot) = self.file_quota.take()
+            && self
+                .quota
+                .as_ref()
+                .is_none_or(|old| snapshot.observed_at_unix_ms > old.observed_at_unix_ms)
+        {
+            self.quota = Some(snapshot);
+        }
     }
 
     fn set_quota(&mut self, quota: Option<QuotaSnapshot>) {
-        let Some(quota) = quota else {
-            return;
-        };
+        let Some(quota) = quota else { return };
         self.saw_event = true;
-        let newer = match (&self.quota, quota.observed_at_unix_ms) {
-            (None, _) => true,
-            (_, None) => true,
-            (Some(old), Some(at)) => at >= old.observed_at_unix_ms.unwrap_or(i64::MIN),
-        };
-        if newer {
-            self.touch_time(quota.observed_at_unix_ms);
-            self.quota = Some(quota);
+        self.touch_time(quota.observed_at_unix_ms);
+        // Within a session, a later rate-only event may have no timestamp.
+        if self.file_quota.as_ref().is_none_or(|old| {
+            match (old.observed_at_unix_ms, quota.observed_at_unix_ms) {
+                (Some(a), Some(b)) => b >= a,
+                _ => true,
+            }
+        }) {
+            self.file_quota = Some(quota);
         }
     }
 
@@ -920,6 +930,24 @@ mod tests {
             Measured::Observed(UsageAmount::new(18))
         );
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn undated_quota_only_fills_a_gap_and_does_not_replace_a_dated_snapshot() {
+        let dir = scratch();
+        let dated = codex_event(10, 1, "12");
+        let undated = r#"{"type":"token_count","rate_limits":{"primary":{"used_percent":90}}}"#;
+        for (first, second) in [(&dated[..], undated), (undated, &dated[..])] {
+            write(&dir, "one.jsonl", first);
+            write(&dir, "two.jsonl", second);
+            let report = read_configured_root(&dir).unwrap();
+            let Measured::Observed(quota) = &report.products[0].quota else {
+                panic!("missing snapshot")
+            };
+            assert_eq!(quota.used_percent, 12.0);
+            assert!(quota.observed_at_unix_ms.is_some());
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
