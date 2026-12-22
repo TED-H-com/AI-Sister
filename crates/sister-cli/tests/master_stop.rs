@@ -393,3 +393,25 @@ fn malformed_completion_latch_never_earns_a_stop_all_success_claim() {
     success(&dir, None, &["stop-all", "--off"]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn expired_recording_terms_show_a_version_and_an_actionable_regrant_command() {
+    let dir = temp("old-consent");
+    let path = dir.join("consent.toml");
+    let old = "version = 1\nlocal_recording = 1\n";
+    std::fs::write(&path, old).unwrap();
+    let text = success(&dir, None, &["consent"]);
+    assert!(
+        text.contains(&format!("現在是第 {} 版", sister_core::consent::VERSION)),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "`sister --data-dir {} consent --grant local-recording`",
+            shell_quoted_data_dir(&dir)
+        )),
+        "{text}"
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), old);
+    std::fs::remove_dir_all(dir).unwrap();
+}

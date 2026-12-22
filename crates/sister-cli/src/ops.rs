@@ -1718,11 +1718,10 @@ pub mod consent {
             };
             println!("→ 她可以錄，而且{frames}。");
         } else if c.get(Sheet::LocalRecording).is_some() {
+            let version = sister_core::consent::VERSION;
+            let grant = cmd(data_dir, "consent --grant local-recording");
             println!(
-                "→ **她不會開始錄**：條文改版了（現在是第 {} 版），要重簽一次。\n  \
-                 `{}`",
-                cmd(data_dir, "consent --grant local-recording"),
-                sister_core::consent::VERSION
+                "→ **她不會開始錄**：條文改版了（現在是第 {version} 版），要重簽一次。\n  `{grant}`"
             );
         } else {
             println!(
