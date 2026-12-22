@@ -2056,6 +2056,15 @@ function paintUsage(raw, actionError = "") {
     message = "公開看板已開啟，還沒查過。";
   }
   const skipBits = [];
+  if (Number(raw?.local_files_capped) > 0) {
+    skipBits.push(`達讀取上限未讀 ${raw.local_files_capped} 個檔案`);
+  }
+  if (Number(raw?.local_skipped_large) > 0) {
+    skipBits.push(`過大檔案 ${raw.local_skipped_large} 個`);
+  }
+  if (Number(raw?.local_truncated_lines) > 0) {
+    skipBits.push(`過長資料 ${raw.local_truncated_lines} 行`);
+  }
   if (Number(raw?.local_skipped_deep) > 0) {
     skipBits.push(`深度超過上限的目錄 ${raw.local_skipped_deep} 個`);
   }
@@ -2086,12 +2095,14 @@ function paintUsage(raw, actionError = "") {
     const remaining =
       local.remaining_tokens == null ? "剩餘 token：未知" : `剩餘 token：${local.remaining_tokens}`;
     const observedAt = formatUtcStamp(local.observed_at_unix_ms);
-    const when = observedAt === "" ? "" : `；時間 ${observedAt}`;
+    const when = observedAt === "" ? "" : `；最新紀錄 ${observedAt}`;
+    const quotaAt = formatUtcStamp(local.quota_observed_at_unix_ms);
     const quota =
       local.quota_used_percent == null
         ? "額度快照：未知"
         : `額度快照已用 ${local.quota_used_percent}%`;
-    rows.push(`${local.name} ${observed}；${remaining}；${quota}${when}`);
+    const stamp = quotaAt && local.quota_used_percent != null ? `（${quotaAt}）` : "";
+    rows.push(`${local.name} ${observed}${when}；${remaining}；${quota}${stamp}`);
   }
   for (const product of raw?.products || []) {
     let reset = "公開看板沒有已驗證重置事件";

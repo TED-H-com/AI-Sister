@@ -3507,11 +3507,15 @@ console.log("㉛ Usage 開關、停止、錯誤與公開重置不把剩餘畫成
     local_scan_complete: false,
     local_sessions_enabled: true,
     local_files_capped: 3,
+    local_skipped_large: 2,
+    local_truncated_lines: 4,
   });
   await p.emit("usage-status-changed");
   const text = p.node("[data-usage-state]").textContent;
   check("網路錯誤說得出沒查到", text.includes("沒查到") && text.includes("連線逾時"), text);
   check("部分掃描會講出來", text.includes("部分掃描"), text);
+  check("檔案數、檔案大小與過長行分開計數", text.includes("達讀取上限未讀 3 個檔案") &&
+    text.includes("過大檔案 2 個") && text.includes("過長資料 4 行"), text);
   check("錯誤是紅的", p.node("[data-usage-state]").classList.contains("bad"));
 }
 
@@ -4010,6 +4014,7 @@ console.log("㊱ Usage 剩餘 token 讀後端欄位");
         name: "Codex",
         observed_tokens: 125,
         remaining_tokens: 1234,
+        quota_observed_at_unix_ms: 1_757_641_236_000,
         observed_at_unix_ms: 1_757_644_836_000,
         quota_used_percent: 12,
       },
@@ -4019,6 +4024,7 @@ console.log("㊱ Usage 剩餘 token 讀後端欄位");
   await p.emit("usage-status-changed");
   const counted = p.node("[data-usage-board]").textContent;
   check("remaining_tokens 1234 印在畫面上", counted.includes("剩餘 token：1234"), counted);
+  check("快照時間不借用最後一次用量時間", counted.includes("額度快照已用 12%（2025-09-12 01:40 UTC）"), counted);
   check("有剩餘時不再寫未知", !counted.includes("剩餘 token：未知"), counted);
   check(
     "有值那列的時間不是 unix 毫秒",
