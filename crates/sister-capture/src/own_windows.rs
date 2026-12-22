@@ -164,7 +164,7 @@ pub fn is_see_through(style: ExStyle, attributes: Option<LayeredAttributes>) -> 
 /// - 沒畫出來的（隱藏、縮到最小）不管是誰都跳過。
 /// - 她的：`window_rect` 和 `frame_bounds` 兩塊都塗；被 DWM 藏起來、透明、
 ///   形狀不規則都照塗。兩塊都讀不到就整張不抓——少塗一扇就是把那一扇錄進去。
-/// - 別人的：只有確定蓋得住的才擋住她，見 [`covers`]。
+/// - 別人的：只有確定蓋得住的才擋住她，見 `covers`。
 /// - 她自己的視窗不互相擋。
 pub fn own_parts(
     windows_top_first: &[WindowFacts],

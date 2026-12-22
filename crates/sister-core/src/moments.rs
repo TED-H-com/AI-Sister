@@ -51,7 +51,7 @@ pub struct LabeledMoment {
 pub enum CandidateReason {
     /// frame OCR 裡抽到 DateTimeMention 事實。
     DateTimeMention,
-    /// System event 通過 [`system_kind_is_notification`] 的檢查。
+    /// System event 通過 `system_kind_is_notification` 的檢查。
     Notification,
     /// 同一個 focus 停留超過 [`LONG_DWELL_MS`]。
     LongDwell,

@@ -64,7 +64,7 @@ pub enum Level {
 ///
 /// 變的是「親手答應」長什麼樣子：alpha.69 只有字母人上那顆 suggestion 按鈕的
 /// click handler，所以這段話當時寫的是「只能由 UI 的按鈕鑄出」；alpha.70 的
-/// `sister do` 在終端機上讀一個「好」，走的是同一個 [`Suggestion::press`]。
+/// `sister do` 在終端機上讀一個「好」，走的是同一個 [`SuggestionButton::press`]。
 /// 兩個都是人，都不是模型——名單會再長，型別上的那道牆不會鬆。
 #[derive(Debug, PartialEq, Eq)]
 pub struct UserButtonPress(());

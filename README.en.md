@@ -52,6 +52,35 @@ and resent automatically to the currently selected CLI once you have answered.
 Download from the [project page](https://ted-h-com.github.io/AI-Sister/en/) or
 [Releases](https://github.com/TED-H-com/AI-Sister/releases).
 
+## Reconnect a CLI and check usage in a source build
+
+**If a CLI moved**, open Settings → 大腦 and find the card marked 原連線失效.
+When the new location is detected, choose 重新連接. If the CLI is missing, install it
+and reopen Settings. Only a successful login and probe replace the saved connection.
+Cancellation or failure preserves it. The selected CLI controls model choice.
+AI-Sister rejects a reply if either stdout or stderr exceeds 4 MiB. On cancellation
+or timeout the supervisor removes the bridge workspace and Grok prompt file.
+
+**For local usage**, open Settings → 用量與公開重置看板, enter the absolute path to
+a session JSONL directory, then check 讀本機 Codex／Claude session JSONL.
+Changes save immediately. Uncheck it to stop. Both the local reader and the
+public board default to off and have separate switches. The reader searches
+only the specified directory and skips credential files and symbolic links.
+
+- The latest record and quota snapshot have separate timestamps. A measured
+  zero stays zero. Missing remaining quota stays unknown.
+- The reader selects up to 64 recently modified files, with limits of 2 MiB
+  per file, 8 MiB per scan and 256 KiB per line. Damaged or oversized lines
+  leave valid observations intact and mark the scan as partial.
+- With four synthetic files on Linux, the median scan time fell from
+  **13.726 ms to 6.332 ms** across 11 alternating rounds of eight scans per
+  version. That is **53.9%** less time for identical reports.
+  [Method and examples](docs/DEVELOPER_USAGE.md)
+
+Run `sister consent` to check local recording permission. When terms change,
+the status includes the current version and a renewal command for that data
+directory. To grant local recording alone, run `sister consent --grant local-recording`.
+
 ## Claude Code / Codex Skill
 
 The repo has two official entry points for the same AI-Sister memory lookup skill:
@@ -890,6 +919,8 @@ Most documents under `docs/` and `research/` are in Traditional Chinese;
 | [research/tech-stack.md](research/tech-stack.md) | Technology survey: per-OS capture, Traditional Chinese OCR, SQLite FTS5 and vectors, Tauri overlay, resource budget |
 | [research/cost-model.md](research/cost-model.md) | LLM cost estimates (2026-08 prices): monthly cost for four architecture scenarios |
 | [docs/PERSONA-GUIDELINES.md](docs/PERSONA-GUIDELINES.md) | Persona character definitions, Prompt boundaries and micro-dialectics, and the four-layer memory retention and deletion model |
+| [docs/API_REFERENCE.md](docs/API_REFERENCE.md) | Rust interfaces for memory, evidence and usage |
+| [docs/DEVELOPER_USAGE.md](docs/DEVELOPER_USAGE.md) | Run a synthetic lookup and read a local session report |
 
 The design started from a roundtable debate among four models (Claude / Gemini / Grok / ChatGPT), 7
 questions × 5 rounds. The verbatim extraction is a private conversation and hasn't been published, but

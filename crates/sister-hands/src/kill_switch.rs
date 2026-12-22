@@ -269,7 +269,7 @@ pub fn hotkey_set_action(
 ///
 /// 相等判定直接使用實際負責註冊的 `global-hotkey` 解析器，涵蓋它接受的修飾鍵、
 /// 主鍵與別名形狀。**解析不出來的時候退回逐字比較，不宣稱撞號**——理由見
-/// [`hotkeys_collide`]。
+/// `hotkeys_collide`。
 /// 接線層另把拔手排在暫停前註冊；即使這裡未辨認出撞號，安全鍵仍先拿到組合。
 pub fn plan_hotkeys(pause: &str, hands: &str) -> HotkeyPlan {
     let pause = nonempty(pause);

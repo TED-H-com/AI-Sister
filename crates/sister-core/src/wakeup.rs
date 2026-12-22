@@ -51,7 +51,7 @@ pub enum LastSegment {
     #[default]
     Skipped,
     /// 看過了，沒有值得理解的訊號。痕跡在 `brain_skips`，下次開機
-    /// [`Engine::catch_up`] 看得到已關閉的那一段。
+    /// `Engine::catch_up` 看得到已關閉的那一段。
     NothingWorth,
     /// 跑過 CLI，在時限內結束。
     Ran,

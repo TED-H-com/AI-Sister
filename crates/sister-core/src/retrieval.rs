@@ -18,8 +18,8 @@ use crate::question::{self, Shape};
 pub enum SearchAdjustment {
     Glued(String),
     Relaxed(String),
-    /// 放寬過、他問的是「什麼時候」（[`crate::facts::WHEN_ASKS`]，或尾巴的「時間」，
-    /// 見 [`TAIL_ASKS`]），而且放寬之後底下有東西。改找的字裡已經沒有那幾個字了，
+    /// 放寬過、他問的是「什麼時候」（`crate::facts::WHEN_ASKS`，或尾巴的「時間」，
+    /// 見 `TAIL_ASKS`），而且放寬之後底下有東西。改找的字裡已經沒有那幾個字了，
     /// 底下的時間只剩她記下每一筆的時刻，所以要講明。放寬之後還是空手的話用
     /// [`Self::Relaxed`]。
     RelaxedWhen(String),

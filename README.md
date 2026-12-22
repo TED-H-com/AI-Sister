@@ -39,6 +39,26 @@ AI-Sister 在本機執行最多三條查詢，再把命中的文字與出處交�
 下載請到 [官方網站](https://ted-h-com.github.io/AI-Sister/) 或
 [Releases](https://github.com/TED-H-com/AI-Sister/releases)。
 
+## 從原始碼執行時，如何重連與查用量
+
+**CLI 搬家後**，到「設定 → 大腦」找標成「原連線失效」的那一張。偵測到新位置後，
+按「重新連接」。登入和測試都成功才儲存，取消或失敗會保留原設定。若尚未偵測到，
+安裝後重開設定即可。模型由所選 CLI 決定。每次提問的標準輸出和錯誤輸出各限 4 MiB，
+超過就捨棄這次回覆。取消或逾時後，監督程序會清除這次橋接用的暫存目錄與 Grok 提問檔。
+
+**要查本機用量**，到「設定 → 用量與公開重置看板」，先填 session JSONL 的絕對目錄，
+再勾「讀本機 Codex／Claude session JSONL」。變更立即儲存，取消勾選即可停用。
+預設關閉，只在指定目錄內找檔案，略過驗證檔與符號連結。開啟公開看板是另一個選擇。
+
+- 最新紀錄和額度快照各有自己的時間。讀到 0 就顯示 0，沒有剩餘額度資料就顯示「未知」。
+- 最多選最近修改的 64 個檔，每檔上限 2 MiB，每次合計 8 MiB，每行 256 KiB。
+  遇到損壞或過長的行，仍保留讀到的用量並標示部分掃描。
+- 在 Linux 用 4 個合成檔交錯測試 11 輪，每輪各掃 8 次。單次中位數從 **13.726 ms**
+  降至 **6.332 ms**，縮短 **53.9%**。兩版的完整報表相同。[測法與範例](docs/DEVELOPER_USAGE.md)
+
+用 `sister consent` 查看本機錄製授權。條款換版時，畫面會列出目前版本和對應資料目錄的
+續簽指令。若只要重新同意本機錄製，執行 `sister consent --grant local-recording`。
+
 ## Claude Code / Codex Skill
 
 repo 內有同一條 AI-Sister 記憶查詢 skill 的兩個正式入口：
@@ -728,6 +748,8 @@ Phase 0 的七天自我錄製與磁碟預算還沒達成；CPU／RAM 的真機�
 | [research/tech-stack.md](research/tech-stack.md) | 技術選型調查：per-OS capture、繁中 OCR、SQLite FTS5/向量、Tauri overlay、資源預算 |
 | [research/cost-model.md](research/cost-model.md) | LLM 成本試算（2026-08 實價）：四種架構情境的月費 |
 | [docs/PERSONA-GUIDELINES.md](docs/PERSONA-GUIDELINES.md) | Persona 角色定義、Prompt 邊界與微辯證原則，以及四層記憶保留與刪除模型 |
+| [docs/API_REFERENCE.md](docs/API_REFERENCE.md) | 記憶、來源與本機用量的 Rust 介面 |
+| [docs/DEVELOPER_USAGE.md](docs/DEVELOPER_USAGE.md) | 用合成資料查詢電話、讀取用量與重現量測 |
 
 設計源頭是一場四模型（Claude / Gemini / Grok / ChatGPT）7 題 × 5 輪的 roundtable
 辯論；其逐字萃取屬私下對話，未公開，但所有收斂結論與判決理由都寫進了上面三份設計文件
