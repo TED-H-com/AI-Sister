@@ -100,6 +100,8 @@ program = program.replace('MOMENT_MAP', source[moment_start:moment_end])
 with tempfile.TemporaryDirectory(prefix='a154-native-') as temp:
     temp = Path(temp)
     (temp / 'src').mkdir()
+    # 離線測試沿用已驗證的相依版本，避免另行解析已撤回的 crate。
+    (temp / 'Cargo.lock').write_bytes((root / 'Cargo.lock').read_bytes())
     (temp / 'src/lib.rs').write_text(program)
     (temp / 'Cargo.toml').write_text(f'''[package]
 name = "a154-native-probe"
