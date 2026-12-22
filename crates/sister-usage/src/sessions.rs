@@ -10,11 +10,12 @@ use crate::model::{
 };
 use crate::{Error, Result};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::SystemTime;
 
 pub const MAX_JSONL_FILES: usize = 64;
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -61,12 +62,11 @@ fn read_configured_root(root: &Path) -> Result<LocalUsageReport> {
         return Err(Error::LocalPathMissing);
     }
     let mut skips = WalkSkips::default();
-    let mut files = Vec::new();
+    let mut files = BinaryHeap::new();
     collect_jsonl(&canonical, 0, &mut files, &mut skips)?;
-    files.sort_by(|a, b| b.mtime.cmp(&a.mtime).then(a.path.cmp(&b.path)));
-    let files_found = files.len() as u32;
-    let files_capped = files.len().saturating_sub(MAX_JSONL_FILES) as u32;
-    files.truncate(MAX_JSONL_FILES);
+    let files = files.into_sorted_vec();
+    let files_found = (files.len() as u32).saturating_add(skips.capped);
+    let files_capped = skips.capped;
 
     let mut bytes_budget = MAX_TOTAL_BYTES;
     let mut files_read = 0_u32;
@@ -77,7 +77,10 @@ fn read_configured_root(root: &Path) -> Result<LocalUsageReport> {
     let mut claude = ProductAcc::new(ProductId::Claude, "claude-session-jsonl");
 
     for file in &files {
-        let meta = fs::metadata(&file.path).map_err(|_| Error::LocalIo)?;
+        let meta = fs::symlink_metadata(&file.path).map_err(|_| Error::LocalIo)?;
+        if !meta.is_file() {
+            return Err(Error::LocalIo);
+        }
         if meta.len() > MAX_FILE_BYTES {
             files_skipped_large += 1;
             continue;
@@ -141,6 +144,7 @@ fn read_configured_root(root: &Path) -> Result<LocalUsageReport> {
 
 #[derive(Default)]
 struct WalkSkips {
+    capped: u32,
     auth: u32,
     deep: u32,
     symlink: u32,
@@ -149,15 +153,17 @@ struct WalkSkips {
     hidden_maybe_session: u32,
 }
 
+// Heap root is the oldest candidate, with deterministic path order for ties.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct FoundFile {
+    mtime: Reverse<Option<SystemTime>>,
     path: PathBuf,
-    mtime: u64,
 }
 
 fn collect_jsonl(
     dir: &Path,
     depth: u32,
-    files: &mut Vec<FoundFile>,
+    files: &mut BinaryHeap<FoundFile>,
     skips: &mut WalkSkips,
 ) -> Result<()> {
     if depth > MAX_WALK_DEPTH {
@@ -194,16 +200,15 @@ fn collect_jsonl(
             collect_jsonl(&path, depth + 1, files, skips)?;
             continue;
         }
-        if !name.ends_with(".jsonl") {
+        if !file_type.is_file() || !name.ends_with(".jsonl") {
             continue;
         }
-        let mtime = fs::metadata(&path)
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|when| when.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let mtime = Reverse(entry.metadata().and_then(|m| m.modified()).ok());
         files.push(FoundFile { path, mtime });
+        if files.len() > MAX_JSONL_FILES {
+            files.pop();
+            skips.capped = skips.capped.saturating_add(1);
+        }
     }
     Ok(())
 }
@@ -1017,6 +1022,51 @@ mod tests {
             report.products[1].observed_tokens,
             Measured::Observed(UsageAmount::new(20))
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn newest_sessions_win_even_within_a_single_second() {
+        let dir = scratch();
+        for i in 0..=MAX_JSONL_FILES {
+            let file = dir.join(format!("{i:03}.jsonl"));
+            fs::write(&file, codex_event(i as u64, 1, "5")).unwrap();
+            File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(
+                    UNIX_EPOCH
+                        + std::time::Duration::from_millis(1_700_000_000_000 + i as u64 * 10),
+                )
+                .unwrap();
+        }
+        let report = read_configured_root(&dir).unwrap();
+        assert_eq!(report.files_found, 65);
+        assert_eq!(report.files_capped, 1);
+        assert_eq!(report.files_read, 64);
+        assert!(!report.scan_complete);
+        assert_eq!(
+            report.products[0].observed_tokens,
+            Measured::Observed(UsageAmount::new((1..=64).sum()))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_named_like_a_session_is_never_a_read_candidate() {
+        let dir = scratch();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(dir.join("pipe.jsonl"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut files = Default::default();
+        collect_jsonl(&dir, 0, &mut files, &mut WalkSkips::default()).unwrap();
+        assert!(files.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
