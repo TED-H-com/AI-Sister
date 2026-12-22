@@ -72,7 +72,7 @@ fn read_configured_root(root: &Path) -> Result<LocalUsageReport> {
     let mut files_read = 0_u32;
     let mut files_skipped_large = 0_u32;
     let mut truncated_lines = 0_u32;
-    let mut hit_byte_cap = false;
+    let mut incomplete_file = false;
     let mut codex = ProductAcc::new(ProductId::Codex, "codex-session-jsonl");
     let mut claude = ProductAcc::new(ProductId::Claude, "claude-session-jsonl");
 
@@ -86,13 +86,13 @@ fn read_configured_root(root: &Path) -> Result<LocalUsageReport> {
             continue;
         }
         if bytes_budget == 0 {
-            hit_byte_cap = true;
+            incomplete_file = true;
             break;
         }
         let scan = parse_jsonl_file(&file.path, &mut bytes_budget, &mut codex, &mut claude)?;
         truncated_lines += scan.truncated_lines;
-        if scan.hit_file_cap {
-            hit_byte_cap = true;
+        if scan.hit_file_cap || scan.malformed {
+            incomplete_file = true;
         }
         files_read += 1;
         codex.flush_file();
@@ -118,7 +118,7 @@ fn read_configured_root(root: &Path) -> Result<LocalUsageReport> {
     let scan_complete = files_capped == 0
         && files_skipped_large == 0
         && truncated_lines == 0
-        && !hit_byte_cap
+        && !incomplete_file
         && skips.deep == 0
         && skips.symlink == 0
         && skips.hidden_maybe_session == 0;
@@ -224,6 +224,7 @@ fn is_auth_name(name: &str) -> bool {
 struct FileScan {
     truncated_lines: u32,
     hit_file_cap: bool,
+    malformed: bool,
 }
 
 fn parse_jsonl_file(
@@ -238,6 +239,7 @@ fn parse_jsonl_file(
     let mut reader = BufReader::new((&file).take(limit));
     let mut line = Vec::new();
     let mut truncated_lines = 0;
+    let mut malformed = false;
     loop {
         line.clear();
         let n = reader
@@ -249,7 +251,7 @@ fn parse_jsonl_file(
             break;
         }
         if line.last() == Some(&b'\n') {
-            ingest_bytes(&line, codex, claude);
+            malformed |= !ingest_bytes(&line, codex, claude);
         } else if n > MAX_LINE_BYTES {
             truncated_lines += 1;
             reader.skip_until(b'\n').map_err(|_| Error::LocalIo)?;
@@ -263,33 +265,32 @@ fn parse_jsonl_file(
     let hit_file_cap =
         consumed == limit && file.metadata().map_err(|_| Error::LocalIo)?.len() > consumed;
     if !line.is_empty() && !hit_file_cap {
-        ingest_bytes(&line, codex, claude);
+        malformed |= !ingest_bytes(&line, codex, claude);
     }
     Ok(FileScan {
         truncated_lines,
         hit_file_cap,
+        malformed,
     })
 }
 
-fn ingest_bytes(line: &[u8], codex: &mut ProductAcc, claude: &mut ProductAcc) {
+// Only a decoding failure makes the scan partial. Providers also emit valid
+// records unrelated to usage, and a later line may still carry a usable total.
+fn ingest_bytes(line: &[u8], codex: &mut ProductAcc, claude: &mut ProductAcc) -> bool {
     let Ok(text) = std::str::from_utf8(line) else {
-        return;
+        return false;
     };
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return;
+    let text = text.trim();
+    if text.is_empty() {
+        return true;
     }
-    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-        return;
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return false;
     };
-    ingest_line(&value, codex, claude);
-}
-
-fn ingest_line(value: &Value, codex: &mut ProductAcc, claude: &mut ProductAcc) {
-    if ingest_codex(value, codex) {
-        return;
+    if !ingest_codex(&value, codex) {
+        ingest_claude(&value, claude);
     }
-    let _ = ingest_claude(value, claude);
+    true
 }
 
 fn ingest_codex(value: &Value, acc: &mut ProductAcc) -> bool {
@@ -331,7 +332,7 @@ fn ingest_codex(value: &Value, acc: &mut ProductAcc) -> bool {
     true
 }
 
-fn ingest_claude(value: &Value, acc: &mut ProductAcc) -> bool {
+fn ingest_claude(value: &Value, acc: &mut ProductAcc) {
     let type_name = value.get("type").and_then(Value::as_str).unwrap_or("");
     let observed_at = parse_time(value.get("timestamp")).or_else(|| parse_time(value.get("ts")));
     if type_name == "assistant"
@@ -342,13 +343,13 @@ fn ingest_claude(value: &Value, acc: &mut ProductAcc) -> bool {
         if let Some(id) = claude_message_id(value)
             && !acc.note_message_id(id)
         {
-            return true;
+            return;
         }
         match claude_tokens(usage) {
             TokenSum::Complete(tokens) => acc.add_tokens(Some(tokens), observed_at),
             TokenSum::Incomplete => acc.mark_tokens_incomplete(),
         }
-        return true;
+        return;
     }
     if type_name == "rate_limit_event"
         || value.get("subtype").and_then(Value::as_str) == Some("rate_limit_event")
@@ -363,9 +364,7 @@ fn ingest_claude(value: &Value, acc: &mut ProductAcc) -> bool {
             observed_at,
             "claude-rate_limit_event",
         ));
-        return true;
     }
-    false
 }
 
 fn token_total(value: Option<&Value>) -> Option<u64> {
@@ -865,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_lines_are_skipped_and_empty_dir_is_unknown() {
+    fn malformed_lines_leave_usage_unknown_and_the_scan_partial() {
         let dir = scratch();
         write(&dir, "broken.jsonl", "not-json\n{]\n");
         let report = read_sessions(LocalReadRequest {
@@ -874,6 +873,25 @@ mod tests {
         });
         assert_eq!(report.files_read, 1);
         assert!(report.products.is_empty());
+        assert!(!report.scan_complete);
+        assert_eq!(report.truncated_lines, 0);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn damaged_lines_preserve_valid_events_and_blank_lines_are_harmless() {
+        let dir = scratch();
+        let valid = format!("  \n{{}}\n{}\n", codex_event(17, 1, "12"));
+        for tail in [b"".as_slice(), b"{", b"\xff\n", b"bad\n{}"] {
+            fs::write(dir.join("mixed.jsonl"), [valid.as_bytes(), tail].concat()).unwrap();
+            let report = read_configured_root(&dir).unwrap();
+            assert_eq!(report.scan_complete, tail.is_empty());
+            assert_eq!(report.truncated_lines, 0);
+            assert_eq!(
+                report.products[0].observed_tokens,
+                Measured::Observed(UsageAmount::new(17))
+            );
+        }
         fs::remove_dir_all(&dir).ok();
     }
 
