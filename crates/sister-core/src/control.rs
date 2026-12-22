@@ -795,6 +795,15 @@ struct ControlLock {
     _file: File,
 }
 
+#[cfg(unix)]
+impl Drop for ControlLock {
+    fn drop(&mut self) {
+        // close 只會在最後一份 fd 關閉時解除 flock。別讓同時啟動的子行程
+        // 把已結束的交易延長到 exec，讓不排隊的 stop 觀測誤判為忙碌。
+        let _ = FileExt::unlock(&self._file);
+    }
+}
+
 impl ControlLock {
     fn acquire(data_dir: &Path) -> Result<Self> {
         let (file, path) = Self::open(data_dir)?;
@@ -958,6 +967,23 @@ mod tests {
             || consent_revoke_barrier(data_dir),
             |seen| *seen != ConsentRevokeBarrier::Uncheckable,
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_transaction_ends_even_with_an_inherited_descriptor() {
+        let dir = Tmp::new("inherited");
+        request_stop(&dir.0).unwrap();
+        let writer = ControlLock::acquire(&dir.0).unwrap();
+        // fork 到 exec 之間，子行程仍握有指向同一 open file description 的 fd。
+        let inherited = writer._file.try_clone().unwrap();
+        assert_eq!(stop_intent(&dir.0), StopIntent::Uncheckable);
+        drop(writer);
+        assert_eq!(
+            stop_intent(&dir.0),
+            StopIntent::Pending(StopReason::Requested)
+        );
+        drop(inherited);
     }
 
     #[test]
