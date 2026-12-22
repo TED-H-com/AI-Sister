@@ -1163,6 +1163,13 @@ footer {
   }
 }
 
+@media (min-width: 761px) and (max-width: 850px) {
+  html[lang="en"] .hero h1 {
+    font-size: clamp(40px, calc(20vw - 112px), 52px);
+    overflow-wrap: anywhere;
+  }
+}
+
 @media (max-width: 760px) {
   .topbar {
     gap: 8px;

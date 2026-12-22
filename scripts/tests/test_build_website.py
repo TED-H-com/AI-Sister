@@ -141,6 +141,12 @@ class WebsiteBuildTests(unittest.TestCase):
             csp = r'http-equiv="Content-Security-Policy"\s+content="([^"]+)"'
             self.assertEqual(one(csp, en), one(csp, zh))
             self.assertIn("script-src 'self'", one(csp, zh))
+            self.assertNotIn("frame-ancestors", one(csp, zh))  # 只有 HTTP header 能設定
+            for page, html in (("index.html", zh), ("en/index.html", en)):
+                icon = one(r'<link rel="icon"[^>]* href="([^"]+)"', html)
+                self.assertTrue(((output / page).parent / icon).samefile(
+                    output / "assets/personas/chatgpt.webp"
+                ))
 
             alternates = r'<link rel="alternate" hreflang="([^"]+)" href="([^"]+)"'
             expected = {
