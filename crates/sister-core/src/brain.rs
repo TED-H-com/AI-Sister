@@ -791,7 +791,7 @@ where
         };
     }
 
-    let mut stdout_pipe = match child.stdout.take() {
+    let stdout_pipe = match child.stdout.take() {
         Some(p) => p,
         None => {
             process_tree.terminate(&mut child);
@@ -808,20 +808,7 @@ where
             };
         }
     };
-    let stderr_pipe = child.stderr.take();
-
-    let stdout_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let pipes = CliOutput::start(Some(stdout_pipe), child.stderr.take());
 
     // stdin writer 必須與 supervision／stdout drain 並行。同步 write 會讓一支完全
     // 不讀 stdin 的 CLI 在 pipe buffer 填滿後卡死，連 120 秒 timeout 都走不到。
@@ -911,8 +898,10 @@ where
         wait_error = late_stdin_error;
     }
 
-    let stdout = String::from_utf8_lossy(&stdout_thread.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_thread.join().unwrap_or_default()).into_owned();
+    let (stdout, stderr) = pipes.finish().unwrap_or_else(|error| {
+        wait_error.get_or_insert(error);
+        (String::new(), String::new())
+    });
     let exit_code = direct_status
         .or(waited_status)
         .and_then(|status| status.code());
@@ -926,6 +915,51 @@ where
         spawn_error: wait_error,
         exit_code,
         process_start: ProcessStart::Started,
+    }
+}
+
+/// CLI 回覆與桌面連線測試共用。每條管線最多保留 4 MiB，超過仍排空，
+/// 讓子行程能結束。任何一邊讀取失敗，兩邊都不能拿來判定成功。
+pub struct CliOutput {
+    stdout: Option<std::thread::JoinHandle<Result<String, String>>>,
+    stderr: Option<std::thread::JoinHandle<Result<String, String>>>,
+}
+
+impl CliOutput {
+    pub fn start(
+        stdout: Option<std::process::ChildStdout>,
+        stderr: Option<std::process::ChildStderr>,
+    ) -> Self {
+        fn reader(
+            mut pipe: impl Read + Send + 'static,
+        ) -> std::thread::JoinHandle<Result<String, String>> {
+            std::thread::spawn(move || {
+                const MAX_BYTES: u64 = 4 * 1024 * 1024;
+                let mut bytes = Vec::new();
+                pipe.by_ref()
+                    .take(MAX_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| "讀取 CLI 回覆失敗".to_owned())?;
+                if bytes.len() as u64 > MAX_BYTES {
+                    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                    return Err("CLI 回覆超過 4 MiB".to_owned());
+                }
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            })
+        }
+        Self {
+            stdout: stdout.map(reader),
+            stderr: stderr.map(reader),
+        }
+    }
+
+    pub fn finish(self) -> Result<(String, String), String> {
+        fn join(thread: std::thread::JoinHandle<Result<String, String>>) -> Result<String, String> {
+            thread.join().map_err(|_| "讀取 CLI 回覆中斷".to_owned())?
+        }
+        let stdout = self.stdout.map(join).transpose();
+        let stderr = self.stderr.map(join).transpose();
+        Ok((stdout?.unwrap_or_default(), stderr?.unwrap_or_default()))
     }
 }
 
@@ -2419,6 +2453,29 @@ mod tests {
         );
         sister_hands::master_stop::release(&dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_oversized_provider_reply_is_drained_but_never_parsed_as_an_answer() {
+        let mut consent = Consent::default();
+        consent.grant(Sheet::CloudReading, 1);
+        for redirect in ["", ">&2"] {
+            let script =
+                format!("cat >/dev/null; printf '{{}}'; head -c 5000000 /dev/zero {redirect}");
+            let outcome = spawn_cli_with_timeout(
+                consent.cloud_permit().unwrap(),
+                test_not_stopped(),
+                "question",
+                "sh",
+                &["-c".into(), script],
+                Duration::from_secs(10),
+            );
+            assert_eq!(outcome.exit_code, Some(0));
+            assert!(!outcome.timed_out);
+            assert!(outcome.spawn_error.is_some());
+            assert!(outcome.stdout.is_empty() && outcome.stderr.is_empty());
+        }
     }
 
     #[cfg(unix)]

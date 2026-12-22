@@ -8,7 +8,7 @@ use sister_core::provider_cli::{
     BrainProvider, READY_PROMPT, bridge_args, output_has_ready_token, parse_bridge_args,
 };
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -484,21 +484,7 @@ fn run_managed<S: AsRef<std::ffi::OsStr>>(
         drop(stdin);
     }
 
-    let stdout_thread = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
-            bytes
-        })
-    });
-    let stderr_thread = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
-            bytes
-        })
-    });
-
+    let pipes = sister_core::brain::CliOutput::start(child.stdout.take(), child.stderr.take());
     let started = Instant::now();
     let mut cancelled = false;
     let mut timed_out = false;
@@ -509,6 +495,7 @@ fn run_managed<S: AsRef<std::ffi::OsStr>>(
             Err(error) => {
                 process_tree.terminate(&mut child);
                 let _ = child.wait();
+                let _ = pipes.finish();
                 return Err(format!("等待 {}：{error}", executable.display()));
             }
         }
@@ -527,14 +514,7 @@ fn run_managed<S: AsRef<std::ffi::OsStr>>(
     // 正常 direct child 結束時仍可能留 descendants 握著 pipe。關 Job／殺 process
     // group 後再 join，reader 才一定收得回來。
     process_tree.terminate(&mut child);
-    let stdout = stdout_thread
-        .and_then(|thread| thread.join().ok())
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default();
-    let stderr = stderr_thread
-        .and_then(|thread| thread.join().ok())
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default();
+    let (stdout, stderr) = pipes.finish()?;
     Ok(RunOutput {
         stdout,
         stderr,
