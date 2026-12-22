@@ -736,21 +736,24 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_managed_process(&mut child_command, false);
-    let mut child = match child_command.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return SpawnOutcome {
-                payload_chars_written: 0,
-                duration_ms: started.elapsed().as_millis() as u64,
-                stdout: String::new(),
-                stderr: String::new(),
-                timed_out: false,
-                spawn_error: Some(format!("叫不起 `{command}`：{e}")),
-                exit_code: None,
-                process_start: ProcessStart::NeverStarted,
-            };
-        }
-    };
+    let _active_until_child_settles = not_stopped;
+    let prepared = crate::provider_cli::PrivateWorkspace::supervise_bridge(&mut child_command);
+    let (mut child, _bridge_root) =
+        match prepared.and_then(|root| child_command.spawn().map(|child| (child, root))) {
+            Ok(c) => c,
+            Err(e) => {
+                return SpawnOutcome {
+                    payload_chars_written: 0,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: false,
+                    spawn_error: Some(format!("叫不起 `{command}`：{e}")),
+                    exit_code: None,
+                    process_start: ProcessStart::NeverStarted,
+                };
+            }
+        };
     // Test seam at the only dangerous Windows interval. The production
     // callback is empty; the spawned primary thread must already be suspended
     // before this point, and Job attachment below is its only route to resume.
@@ -831,7 +834,6 @@ where
     if stdin_result.is_some() {
         drop(stop_boundary.take());
     }
-    let _active_until_child_settles = not_stopped;
 
     let mut direct_status: Option<ExitStatus> = None;
     let mut timed_out = false;

@@ -457,6 +457,8 @@ fn run_managed<S: AsRef<std::ffi::OsStr>>(
             .stderr(Stdio::piped());
     }
     sister_core::brain::configure_managed_process(&mut command, visible_console);
+    let _bridge_root = sister_core::provider_cli::PrivateWorkspace::supervise_bridge(&mut command)
+        .map_err(|error| format!("建立 CLI 工作目錄：{error}"))?;
     let mut child = command
         .spawn()
         .map_err(|error| format!("啟動 {}：{error}", executable.display()))?;

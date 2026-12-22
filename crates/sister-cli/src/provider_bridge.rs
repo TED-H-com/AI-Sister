@@ -11,63 +11,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, ensure};
-use sister_core::provider_cli::BrainProvider;
+use sister_core::provider_cli::{BrainProvider, PrivateWorkspace};
 
 static NEXT_PROMPT_FILE: AtomicU64 = AtomicU64::new(1);
-static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(1);
-
-struct PrivateWorkspace {
-    path: PathBuf,
-}
-
-impl PrivateWorkspace {
-    fn create() -> Result<Self> {
-        let directory = std::env::temp_dir()
-            .join("AI-Sister")
-            .join("provider-workspaces");
-        std::fs::create_dir_all(&directory)
-            .with_context(|| format!("建立 provider 工作目錄 {}", directory.display()))?;
-        for _ in 0..32 {
-            let serial = NEXT_WORKSPACE.fetch_add(1, Ordering::Relaxed);
-            let path = directory.join(format!(
-                "run-{}-{}-{}",
-                std::process::id(),
-                sister_core::now_ms(),
-                serial
-            ));
-            let created = create_private_directory(&path);
-            match created {
-                Ok(()) => return Ok(Self { path }),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("建立 provider 工作目錄 {}", path.display()));
-                }
-            }
-        }
-        anyhow::bail!("建立 provider 工作目錄時連續撞名")
-    }
-}
-
-impl Drop for PrivateWorkspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn create_private_directory(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder.create(path)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::DirBuilder::new().create(path)
-    }
-}
 
 struct PrivatePromptFile {
     path: PathBuf,
@@ -172,7 +118,7 @@ fn run_prompt(provider: BrainProvider, executable: &Path, prompt: &str) -> Resul
     let mut command = Command::new(executable);
     command
         .args(&args)
-        .current_dir(&workspace.path)
+        .current_dir(workspace.path())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
@@ -245,7 +191,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let fixture = PrivateWorkspace::create().unwrap();
-        let executable = fixture.path.join("provider");
+        let executable = fixture.path().join("provider");
         std::fs::write(
             &executable,
             r#"#!/bin/sh
@@ -275,7 +221,7 @@ exec sleep 5
         let root = std::env::temp_dir().join(format!(
             "sister-provider-bridge-fixture-{}-{}",
             std::process::id(),
-            NEXT_WORKSPACE.fetch_add(1, Ordering::Relaxed)
+            sister_core::now_ms()
         ));
         std::fs::create_dir_all(&root).unwrap();
         let executable = root.join("provider-fixture.sh");

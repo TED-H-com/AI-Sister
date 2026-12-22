@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -152,6 +153,86 @@ pub fn parse_bridge_args(args: &[String]) -> Option<(BrainProvider, PathBuf)> {
 
 pub fn output_has_ready_token(stdout: &str) -> bool {
     stdout.lines().any(|line| line.trim() == READY_TOKEN)
+}
+
+static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(1);
+
+/// Owned by the process that created it, never by a path supplied by a child.
+pub struct PrivateWorkspace {
+    path: PathBuf,
+}
+
+impl PrivateWorkspace {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn create() -> std::io::Result<Self> {
+        let directory = std::env::temp_dir()
+            .join("AI-Sister")
+            .join("provider-workspaces");
+        std::fs::create_dir_all(&directory)?;
+        Self::create_in(&directory)
+    }
+
+    fn create_in(directory: &Path) -> std::io::Result<Self> {
+        for _ in 0..32 {
+            let serial = NEXT_WORKSPACE.fetch_add(1, Ordering::Relaxed);
+            let path = directory.join(format!(
+                "run-{}-{}-{}",
+                std::process::id(),
+                crate::now_ms(),
+                serial
+            ));
+            let created = create_private_directory(&path);
+            match created {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::ErrorKind::AlreadyExists.into())
+    }
+
+    /// The bridge cannot run Drop after SIGKILL or Job termination. Keep an
+    /// outer directory alive in the supervisor until the child has been reaped.
+    /// Login, version probes and custom commands retain their usual temp root.
+    pub fn supervise_bridge(command: &mut std::process::Command) -> std::io::Result<Option<Self>> {
+        let mut args = command.get_args();
+        if args.len() != 3
+            || args.next() != Some(std::ffi::OsStr::new(BRIDGE_COMMAND))
+            || args
+                .next()
+                .and_then(|arg| arg.to_str())
+                .and_then(BrainProvider::from_id)
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let root = Self::create_in(&std::path::absolute(std::env::temp_dir())?)?;
+        command.env(if cfg!(windows) { "TMP" } else { "TMPDIR" }, root.path());
+        Ok(Some(root))
+    }
+}
+
+impl Drop for PrivateWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new().create(path)
+    }
 }
 
 #[cfg(test)]
