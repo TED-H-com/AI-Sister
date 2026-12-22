@@ -2379,6 +2379,7 @@ function validBrainCliView(next) {
     !Array.isArray(next?.providers) ||
     next.providers.length !== BRAIN_PROVIDER_IDS.length ||
     (!BRAIN_PROVIDER_IDS.includes(next?.selected) && next?.selected !== null) ||
+    (next?.selected_missing !== undefined && typeof next.selected_missing !== "boolean") ||
     typeof next?.custom_configured !== "boolean" ||
     typeof next?.busy !== "boolean"
   ) {
@@ -2405,6 +2406,7 @@ function setBrainCliView(next) {
 
 function paintBrain() {
   const selected = brainCliView?.selected ?? null;
+  const missing = brainCliView?.selected_missing === true;
   const busy = brainCliBusy || brainCliView?.busy === true;
   for (const providerId of BRAIN_PROVIDER_IDS) {
     const nodes = el.brainProviders[providerId];
@@ -2413,8 +2415,10 @@ function paintBrain() {
     const active = selected === providerId;
     nodes.card?.classList.toggle("active", active);
     if (nodes.status) {
-      nodes.status.textContent = !provider
-        ? "正在偵測…"
+      nodes.status.textContent = active && missing
+        ? "原連線失效"
+        : !provider
+          ? "正在偵測…"
         : !installed
           ? "未安裝"
           : active
@@ -2424,14 +2428,14 @@ function paintBrain() {
             : provider.version ?? "已安裝";
     }
     if (nodes.action) {
-      nodes.action.textContent = active ? "重新登入" : "登入並選用";
+      nodes.action.textContent = active ? (missing ? "重新連接" : "重新登入") : "登入並選用";
       nodes.action.disabled = unreadable || busy || !installed;
     }
   }
 
   if (el.brainTest) {
     el.brainTest.hidden = selected === null;
-    el.brainTest.disabled = unreadable || busy || selected === null;
+    el.brainTest.disabled = unreadable || busy || selected === null || missing;
   }
   if (el.brainCancel) {
     el.brainCancel.hidden = !busy;
@@ -2456,8 +2460,15 @@ function paintBrain() {
       : "選一個已安裝的 CLI。";
     return;
   }
-  const label =
-    brainCliView.providers.find((provider) => provider.id === selected)?.label ?? selected;
+  const current = brainCliView.providers.find((provider) => provider.id === selected);
+  const label = current?.label ?? selected;
+  if (missing) {
+    el.brainSay.classList.add("bad");
+    el.brainSay.textContent = current?.installed
+      ? `找不到原本的 ${label} 連線。按「重新連接」登入並測試，成功後才會更改設定。`
+      : `找不到原本的 ${label}。安裝後重開設定，或選用其他已安裝的 CLI。`;
+    return;
+  }
   if (cloudOk === null) {
     el.brainSay.textContent = `${label} 已接好。`;
     return;

@@ -1376,6 +1376,22 @@ console.log("⑯ᵈ 登入成功才獨立保存，不經頁尾 settings_write");
   check("未選、未同意、已可用三種狀態沒有混在一起", unique.size === 3, four);
 }
 
+{
+  const moved = { ...brainView("codex"), selected_missing: true };
+  const p = await open({ brain: moved, cloud: true });
+  const action = p.node("[data-brain-codex-action]");
+  check("安裝位置變動不再顯示已接好", !p.brainSay().includes("已接好") &&
+    p.brainSay().includes("重新連接") && p.node("[data-brain-test]").disabled, p.brainSay());
+  check("沒有自動改用新路徑", calls(p, "brain_cli_connect").length === 0 &&
+    !action.disabled && action.textContent === "重新連接", p.invokes);
+  await p.act("[data-brain-codex-action]");
+  check("重新連接後能再測試", calls(p, "brain_cli_connect").length === 1 &&
+    !p.node("[data-brain-test]").disabled && p.brainSay().includes("測通"), p.brainSay());
+  const gone = await open({ brain: { ...brainView("gemini"), selected_missing: true }, cloud: true });
+  check("已移除的 CLI 不會說自己已接好", gone.brainSay().includes("找不到") &&
+    gone.node("[data-brain-gemini-action]").disabled && gone.node("[data-brain-test]").disabled, gone.brainSay());
+}
+
 console.log("⑰ 已選的大腦可以單獨測試");
 {
   const p = await open({ brain: brainView("grok") });

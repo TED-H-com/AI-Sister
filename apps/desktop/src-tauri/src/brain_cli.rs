@@ -26,6 +26,7 @@ const JOB_CANCELLING: u8 = 2;
 pub struct BrainCliView {
     providers: Vec<ProviderView>,
     selected: Option<&'static str>,
+    selected_missing: bool,
     custom_configured: bool,
     busy: bool,
 }
@@ -75,6 +76,13 @@ pub(crate) fn begin(state: &Arc<AtomicU8>) -> Result<BusyClaim, String> {
     BusyClaim::take(state)
 }
 
+fn selected_missing(config: &sister_core::config::Config) -> bool {
+    config.brain.cli().is_some_and(|(command, args)| {
+        parse_bridge_args(args)
+            .is_some_and(|(_, provider)| !Path::new(command).is_file() || !provider.is_file())
+    })
+}
+
 pub fn read_view(config_path: &Path, state: &Arc<AtomicU8>) -> Result<BrainCliView, String> {
     let config =
         sister_core::config::Config::load(config_path).map_err(|error| format!("{error:#}"))?;
@@ -103,6 +111,7 @@ pub fn read_view(config_path: &Path, state: &Arc<AtomicU8>) -> Result<BrainCliVi
     Ok(BrainCliView {
         providers,
         selected: selected.map(BrainProvider::id),
+        selected_missing: selected_missing(&config),
         custom_configured,
         busy: state.load(Ordering::Acquire) != JOB_IDLE,
     })
@@ -508,6 +517,27 @@ fn run_managed<S: AsRef<std::ffi::OsStr>>(
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn saved_bridge_requires_both_original_executables() {
+        let exe = std::env::current_exe().unwrap();
+        let missing = exe.join("missing");
+        let mut config = sister_core::config::Config::default();
+        assert!(!selected_missing(&config));
+        for (command, provider, gone) in [
+            (&exe, &exe, false),
+            (&exe, &missing, true),
+            (&missing, &exe, true),
+        ] {
+            config.set_brain_cli_from_page(
+                command.to_string_lossy().into_owned(),
+                bridge_args(BrainProvider::Codex, provider),
+            );
+            assert_eq!(selected_missing(&config), gone);
+        }
+        config.set_brain_cli_from_page("custom".into(), vec![]);
+        assert!(!selected_missing(&config));
+    }
 
     #[test]
     fn detection_uses_exact_provider_filename_and_path_order() {
