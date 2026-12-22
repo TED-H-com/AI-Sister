@@ -232,6 +232,25 @@ class WebsiteBuildTests(unittest.TestCase):
                     MODULE.build(output, source=source)
                 self.assertFalse(output.exists())
 
+    def test_language_links_check_the_destination_fragment(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            source = pathlib.Path(raw) / "source"
+            shutil.copytree(MODULE.SOURCE, source)
+            page = source / "en/index.html"
+            html = page.read_text(encoding="utf-8").replace(
+                'href="../"', 'href="../?from=en#privacy"'
+            )
+            page.write_text(html, encoding="utf-8")
+            MODULE.build(pathlib.Path(raw) / "valid", source=source)
+
+            # The English source still contains #privacy. Only its target lost it.
+            zh = source / "index.html"
+            zh.write_text(zh.read_text(encoding="utf-8").replace(
+                'id="privacy"', 'id="privacy-zh"'
+            ).replace('href="#privacy"', 'href="#privacy-zh"'), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"en/index.html.*index.html#privacy"):
+                MODULE.build(pathlib.Path(raw) / "invalid", source=source)
+
     def test_existing_output_is_never_overwritten(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             output = pathlib.Path(directory) / "site"
