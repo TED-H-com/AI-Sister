@@ -10,7 +10,8 @@
 
 use anyhow::{Context, Result};
 use fs4::{FileExt, TryLockError};
-use std::fs::{File, Metadata, OpenOptions};
+use sister_hands::master_stop::opened_handle_is_regular;
+use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -870,21 +871,6 @@ impl ControlLock {
         );
         Ok((file, path))
     }
-}
-
-fn opened_handle_is_regular(metadata: &Metadata) -> bool {
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return false;
-        }
-    }
-    true
 }
 
 #[cfg(test)]
