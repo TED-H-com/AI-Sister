@@ -126,14 +126,71 @@ mod tests {
     #[derive(Default)]
     struct Sink {
         executed: Vec<IrreversibleIntent>,
+        log: Vec<&'static str>,
     }
     impl sealed::Sealed for Sink {}
     impl IrreversibleSink for Sink {
-        fn proposed(&mut self, _: &IrreversibleIntent) {}
-        fn refused(&mut self, _: IrreversibleIntent, _: IrreversibleRefusal) {}
-        fn approved(&mut self, _: &IrreversibleIntent) {}
+        fn proposed(&mut self, _: &IrreversibleIntent) {
+            self.log.push("proposed");
+        }
+        fn refused(&mut self, _: IrreversibleIntent, _: IrreversibleRefusal) {
+            self.log.push("refused");
+        }
+        fn approved(&mut self, _: &IrreversibleIntent) {
+            self.log.push("approved");
+        }
         fn execute(&mut self, intent: IrreversibleIntent) {
+            self.log.push("executed");
             self.executed.push(intent);
+        }
+    }
+
+    struct Approver(Option<LiveDecision>);
+    impl LiveApprover for Approver {
+        fn present_and_ask(&mut self, _: &IrreversibleIntent) -> LiveDecision {
+            self.0.take().expect("unexpected approval request")
+        }
+    }
+
+    #[test]
+    fn dispatch_keeps_the_audit_trail_in_execution_order() {
+        use IrreversibleOutcome::{Executed, Refused};
+        use IrreversibleRefusal::{Declined, Stopped};
+        use LiveDecision::{Approve, Decline, Stop};
+        for (decision, stop_at, outcome) in [
+            (None, 1, Refused(Stopped)),
+            (Some(Decline), 0, Refused(Declined)),
+            (Some(Stop), 0, Refused(Stopped)),
+            (Some(Approve), 2, Refused(Stopped)),
+            (Some(Approve), 0, Executed),
+        ] {
+            let intent = IrreversibleIntent {
+                class: NeverInherited::Pay,
+                target: "staging://pay".into(),
+                details: "test".into(),
+            };
+            let mut sink = Sink::default();
+            let mut approver = Approver(decision);
+            let checks = std::cell::Cell::new(0);
+            let result = dispatch(
+                &mut sink,
+                intent.clone(),
+                &mut approver,
+                || 10,
+                || {
+                    checks.set(checks.get() + 1);
+                    checks.get() == stop_at
+                },
+            );
+            assert_eq!(result, outcome);
+            assert!(approver.0.is_none());
+            if outcome == Executed {
+                assert_eq!(sink.log, ["proposed", "approved", "executed"]);
+                assert_eq!(sink.executed, [intent]);
+            } else {
+                assert_eq!(sink.log, ["proposed", "refused"]);
+                assert!(sink.executed.is_empty());
+            }
         }
     }
 
