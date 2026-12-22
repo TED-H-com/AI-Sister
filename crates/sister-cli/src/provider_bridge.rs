@@ -186,11 +186,20 @@ fn run_prompt(provider: BrainProvider, executable: &Path, prompt: &str) -> Resul
         .spawn()
         .with_context(|| format!("啟動 {} {}", provider.label(), executable.display()))?;
     if provider != BrainProvider::Grok {
-        let mut stdin = child.stdin.take().context("provider stdin 沒開成")?;
-        stdin
-            .write_all(prompt.as_bytes())
-            .context("寫入 provider stdin")?;
-        drop(stdin);
+        let sent = child
+            .stdin
+            .take()
+            .context("provider stdin 沒開成")
+            .and_then(|mut stdin| {
+                stdin
+                    .write_all(prompt.as_bytes())
+                    .context("寫入 provider stdin")
+            });
+        if let Err(error) = sent {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
     }
     let status = child.wait().context("等待 provider 回覆")?;
     ensure!(
@@ -228,6 +237,34 @@ mod tests {
         let file = PrivatePromptFile::create("private").unwrap();
         let mode = std::fs::metadata(&file.path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn broken_stdin_reaps_the_provider_before_returning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = PrivateWorkspace::create().unwrap();
+        let executable = fixture.path.join("provider");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+echo $$ > "$0.pid"
+exec 0<&-
+exec sleep 5
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = run_prompt(
+            BrainProvider::Codex,
+            &executable,
+            &"x".repeat(2 * 1024 * 1024),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("stdin"));
+        let pid = std::fs::read_to_string(executable.with_extension("pid")).unwrap();
+        assert!(!Path::new("/proc").join(pid.trim()).exists());
     }
 
     #[cfg(unix)]
