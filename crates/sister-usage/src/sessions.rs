@@ -12,7 +12,7 @@ use crate::{Error, Result};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -227,56 +227,37 @@ fn parse_jsonl_file(
     codex: &mut ProductAcc,
     claude: &mut ProductAcc,
 ) -> Result<FileScan> {
-    let mut file = File::open(path).map_err(|_| Error::LocalIo)?;
-    let mut buf = [0_u8; 4096];
+    let file = File::open(path).map_err(|_| Error::LocalIo)?;
+    let limit = (*bytes_budget).min(MAX_FILE_BYTES);
+    // Bound the underlying reads as well as the longest line allocation.
+    let mut reader = BufReader::new((&file).take(limit));
     let mut line = Vec::new();
-    let mut file_consumed = 0_u64;
-    let mut truncated_lines = 0_u32;
-    let mut skipping_line = false;
-    let mut hit_file_cap = false;
+    let mut truncated_lines = 0;
     loop {
-        if *bytes_budget == 0 || file_consumed >= MAX_FILE_BYTES {
-            hit_file_cap = true;
+        line.clear();
+        let n = reader
+            .by_ref()
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| Error::LocalIo)?;
+        if n == 0 {
             break;
         }
-        let read = file.read(&mut buf).map_err(|_| Error::LocalIo)?;
-        if read == 0 {
-            break;
-        }
-        let allowed = (*bytes_budget)
-            .min(MAX_FILE_BYTES.saturating_sub(file_consumed))
-            .min(read as u64) as usize;
-        if allowed < read {
-            hit_file_cap = true;
-        }
-        *bytes_budget = bytes_budget.saturating_sub(allowed as u64);
-        file_consumed = file_consumed.saturating_add(allowed as u64);
-        for &byte in &buf[..allowed] {
-            if skipping_line {
-                if byte == b'\n' {
-                    skipping_line = false;
-                    line.clear();
-                }
-                continue;
-            }
-            if byte == b'\n' {
-                ingest_bytes(&line, codex, claude);
-                line.clear();
-                continue;
-            }
-            if line.len() >= MAX_LINE_BYTES {
-                truncated_lines += 1;
-                skipping_line = true;
-                line.clear();
-                continue;
-            }
-            line.push(byte);
-        }
-        if hit_file_cap {
+        if line.last() == Some(&b'\n') {
+            ingest_bytes(&line, codex, claude);
+        } else if n > MAX_LINE_BYTES {
+            truncated_lines += 1;
+            reader.skip_until(b'\n').map_err(|_| Error::LocalIo)?;
+        } else {
+            // A JSON prefix can parse even if bytes after the cap invalidate it.
             break;
         }
     }
-    if !skipping_line && !line.is_empty() {
+    let consumed = limit - reader.into_inner().limit();
+    *bytes_budget -= consumed;
+    let hit_file_cap =
+        consumed == limit && file.metadata().map_err(|_| Error::LocalIo)?.len() > consumed;
+    if !line.is_empty() && !hit_file_cap {
         ingest_bytes(&line, codex, claude);
     }
     Ok(FileScan {
@@ -966,6 +947,49 @@ mod tests {
         };
         assert!((quota.used_percent - 12.0).abs() < f64::EPSILON);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn exact_budget_is_complete_but_a_valid_prefix_of_a_cut_line_is_not_an_event() {
+        let dir = scratch();
+        let path = dir.join("bounded.jsonl");
+        let event = codex_event(17, 1, "12");
+        for (suffix, partial) in [("", false), ("broken", true)] {
+            fs::write(&path, format!("{event}{suffix}")).unwrap();
+            let mut codex = ProductAcc::new(ProductId::Codex, "test");
+            let mut claude = ProductAcc::new(ProductId::Claude, "test");
+            let mut budget = event.len() as u64;
+            let scan = parse_jsonl_file(&path, &mut budget, &mut codex, &mut claude).unwrap();
+            assert_eq!(budget, 0);
+            assert_eq!(scan.hit_file_cap, partial);
+            assert_eq!(codex.finish().is_none(), partial);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_overlong_lines_are_discarded_and_reading_resumes_after_newline() {
+        let dir = scratch();
+        let first = codex_event(5, 5, "25");
+        let exact = format!("{first}{}", " ".repeat(MAX_LINE_BYTES - first.len()));
+        write(
+            &dir,
+            "lines.jsonl",
+            &format!("{exact}\n{exact} \n{CLAUDE_ASSISTANT}"),
+        );
+        let report = read_configured_root(&dir).unwrap();
+        assert_eq!(report.truncated_lines, 1);
+        assert!(!report.scan_complete);
+        assert_eq!(report.products.len(), 2);
+        assert_eq!(
+            report.products[0].observed_tokens,
+            Measured::Observed(UsageAmount::new(5))
+        );
+        assert_eq!(
+            report.products[1].observed_tokens,
+            Measured::Observed(UsageAmount::new(20))
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
