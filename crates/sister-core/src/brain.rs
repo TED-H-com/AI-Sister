@@ -818,8 +818,13 @@ where
     let (stdin_done_tx, stdin_done_rx) = std::sync::mpsc::channel();
     let mut stdin_thread = child.stdin.take().map(|mut stdin| {
         let payload = payload.to_owned();
+        let stop = pipes.stop.clone();
         std::thread::spawn(move || {
-            let result = match write_payload(&mut stdin, &payload) {
+            #[cfg(unix)]
+            if let Err(error) = nonblocking_stdin(&stdin) {
+                return (0, Some(format!("設定 CLI stdin 失敗：{error}")));
+            }
+            let result = match write_payload(&mut stdin, &payload, &stop) {
                 Ok(written) => (written, None),
                 Err((written, error)) => (written, Some(format!("寫入 CLI stdin 失敗：{error}"))),
             };
@@ -880,10 +885,10 @@ where
         }
     }
 
-    // 不論 direct child 是正常退出、寫入失敗或逾時，都終止同一 invocation 留下的
-    // descendants，之後 reader join 才有明確上界。這不會把 provider 已收走的
-    // request 說成取消；它只讓本機 CLI process tree 確實排乾。
+    // Unix 子行程可能另開 session，終止原群組後仍握著管線。
+    // 先停止寫入，再收已經進管線的回覆。全停邊界要保留到 writer 結束。
     process_tree.terminate(&mut child);
+    pipes.stop.cancel();
     let waited_status = child.wait().ok();
     if stdin_result.is_none() {
         stdin_result = Some(
@@ -923,6 +928,7 @@ where
 /// CLI 回覆與桌面連線測試共用。每條管線最多保留 4 MiB，超過仍排空，
 /// 讓子行程能結束。任何一邊讀取失敗，兩邊都不能拿來判定成功。
 pub struct CliOutput {
+    stop: Cancellation,
     stdout: Option<std::thread::JoinHandle<Result<String, String>>>,
     stderr: Option<std::thread::JoinHandle<Result<String, String>>>,
 }
@@ -933,29 +939,76 @@ impl CliOutput {
         stderr: Option<std::process::ChildStderr>,
     ) -> Self {
         fn reader(
-            mut pipe: impl Read + Send + 'static,
+            #[cfg(unix)] mut pipe: impl Read + std::os::fd::AsRawFd + Send + 'static,
+            #[cfg(not(unix))] mut pipe: impl Read + Send + 'static,
+            stop: Cancellation,
         ) -> std::thread::JoinHandle<Result<String, String>> {
             std::thread::spawn(move || {
-                const MAX_BYTES: u64 = 4 * 1024 * 1024;
+                const MAX_BYTES: usize = 4 * 1024 * 1024;
                 let mut bytes = Vec::new();
-                pipe.by_ref()
-                    .take(MAX_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| "讀取 CLI 回覆失敗".to_owned())?;
-                if bytes.len() as u64 > MAX_BYTES {
-                    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                let mut buffer = [0; 8192];
+                let mut oversized = false;
+                #[cfg(unix)]
+                let mut draining = None;
+                loop {
+                    #[cfg(unix)]
+                    {
+                        // One reader owns this pipe. poll wakes for queued data
+                        // or EOF, even when the direct child has already exited.
+                        if stop.is_cancelled()
+                            && draining.get_or_insert_with(Instant::now).elapsed()
+                                >= Duration::from_millis(200)
+                        {
+                            return Err("CLI 結束後回覆管線仍未關閉".to_owned());
+                        }
+                        let mut fd = libc::pollfd {
+                            fd: pipe.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        // SAFETY: one live descriptor and a single writable pollfd.
+                        match unsafe { libc::poll(&mut fd, 1, 50) } {
+                            0 => continue,
+                            -1 if std::io::Error::last_os_error().kind()
+                                == std::io::ErrorKind::Interrupted =>
+                            {
+                                continue;
+                            }
+                            -1 => return Err("等待 CLI 回覆失敗".to_owned()),
+                            _ => {}
+                        }
+                    }
+                    let count = match pipe.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(count) => count,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return Err("讀取 CLI 回覆失敗".to_owned()),
+                    };
+                    if !oversized && bytes.len() + count <= MAX_BYTES {
+                        bytes.extend_from_slice(&buffer[..count]);
+                    } else {
+                        oversized = true;
+                        if stop.is_cancelled() {
+                            break;
+                        }
+                    }
+                }
+                if oversized {
                     return Err("CLI 回覆超過 4 MiB".to_owned());
                 }
                 Ok(String::from_utf8_lossy(&bytes).into_owned())
             })
         }
+        let stop = Cancellation::default();
         Self {
-            stdout: stdout.map(reader),
-            stderr: stderr.map(reader),
+            stdout: stdout.map(|pipe| reader(pipe, stop.clone())),
+            stderr: stderr.map(|pipe| reader(pipe, stop.clone())),
+            stop,
         }
     }
 
     pub fn finish(self) -> Result<(String, String), String> {
+        self.stop.cancel();
         fn join(thread: std::thread::JoinHandle<Result<String, String>>) -> Result<String, String> {
             thread.join().map_err(|_| "讀取 CLI 回覆中斷".to_owned())?
         }
@@ -965,16 +1018,42 @@ impl CliOutput {
     }
 }
 
-fn write_payload(writer: &mut impl Write, payload: &str) -> Result<usize, (usize, std::io::Error)> {
+#[cfg(unix)]
+fn nonblocking_stdin(stdin: &std::process::ChildStdin) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = stdin.as_raw_fd();
+    // SAFETY: the writer exclusively owns this open pipe end. Preserve other flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn write_payload(
+    writer: &mut impl Write,
+    payload: &str,
+    stop: &Cancellation,
+) -> Result<usize, (usize, std::io::Error)> {
     let bytes = payload.as_bytes();
     let mut written = 0;
     while written < bytes.len() {
+        if stop.is_cancelled() {
+            return Err((
+                chars_in_written_prefix(payload, written),
+                std::io::ErrorKind::BrokenPipe.into(),
+            ));
+        }
         match writer.write(&bytes[written..]) {
             Ok(0) => {
                 let chars = chars_in_written_prefix(payload, written);
                 return Err((chars, std::io::ErrorKind::WriteZero.into()));
             }
             Ok(n) => written += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             Err(error) => return Err((chars_in_written_prefix(payload, written), error)),
         }
     }
@@ -2564,6 +2643,75 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn detached_pipe_holders_cannot_delay_cancel_timeout_or_master_stop() {
+        // A separate session is outside killpg. It holds all three pipes until
+        // released by this test, with a finite escape hatch for a broken build.
+        let script = r#"
+import os, pathlib, sys, time
+root = pathlib.Path(sys.argv[1])
+if os.fork():
+    time.sleep(30)
+    sys.exit(0)
+os.setsid()
+(root/'ready').touch()
+deadline = time.monotonic() + 6
+while not (root/'release').exists():
+    if time.monotonic() >= deadline:
+        (root/'expired').touch()
+        break
+    time.sleep(0.02)
+(root/'done').touch()
+"#;
+        for cancel in [true, false] {
+            let root = crate::provider_cli::PrivateWorkspace::create().unwrap();
+            let dir = root.path();
+            let mut consent = Consent::default();
+            consent.grant(Sheet::CloudReading, 1);
+            let cancellation = Cancellation::default();
+            let signal = cancellation.clone();
+            let ready = dir.join("ready");
+            let observer = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !ready.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if cancel {
+                    signal.cancel();
+                }
+                assert!(ready.exists());
+            });
+            let result = spawn_cli_with_timeout_and_cancellation(
+                consent.cloud_permit().unwrap(),
+                not_stopped(dir).unwrap(),
+                &"字".repeat(512 * 1024),
+                "python3",
+                &["-c".into(), script.into(), dir.display().to_string()],
+                Duration::from_secs(2),
+                &cancellation,
+            );
+            observer.join().unwrap();
+            sister_hands::master_stop::engage(dir, 1).unwrap();
+            std::fs::write(dir.join("release"), "").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !dir.join("done").exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(dir.join("done").exists());
+            assert!(
+                !dir.join("expired").exists(),
+                "waited for the detached child's EOF"
+            );
+            assert_eq!(result.timed_out, !cancel);
+            assert!(!result.completed_the_ask());
+            assert!(result.payload_chars_written < 512 * 1024);
+            if cancel {
+                assert!(result.spawn_error.unwrap().contains("取消"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn inherited_output_pipe_in_a_descendant_cannot_hold_the_invocation_open() {
         let mut consent = Consent::default();
         consent.grant(Sheet::CloudReading, 1);
@@ -2971,7 +3119,8 @@ mod tests {
         }
 
         let payload = "甲乙abc";
-        let (written, error) = write_payload(&mut StopsAfter(3), payload).expect_err("管線要斷");
+        let (written, error) = write_payload(&mut StopsAfter(3), payload, &Cancellation::default())
+            .expect_err("管線要斷");
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
         assert_eq!(written, 1, "只完整寫進第一個中文字");
         assert_ne!(written, payload.chars().count(), "不能把整包記成已送出");
