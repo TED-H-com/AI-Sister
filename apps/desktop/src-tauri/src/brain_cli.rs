@@ -90,10 +90,25 @@ pub(crate) fn begin(state: &Arc<AtomicU8>) -> Result<BusyClaim, String> {
     BusyClaim::take(state)
 }
 
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    meta.is_file()
+}
+
 fn selected_missing(config: &sister_core::config::Config) -> bool {
     config.brain.cli().is_some_and(|(command, args)| {
-        parse_bridge_args(args)
-            .is_some_and(|(_, provider)| !Path::new(command).is_file() || !provider.is_file())
+        parse_bridge_args(args).is_some_and(|(_, provider)| {
+            !is_executable(Path::new(command)) || !is_executable(&provider)
+        })
     })
 }
 
@@ -212,13 +227,13 @@ fn probe(
     provider_executable: &Path,
     state: &Arc<AtomicU8>,
 ) -> Result<(), String> {
-    if !sister_executable.is_file() {
+    if !is_executable(sister_executable) {
         return Err(format!(
             "找不到 sister CLI：{}",
             sister_executable.display()
         ));
     }
-    if !provider_executable.is_file() {
+    if !is_executable(provider_executable) {
         return Err(format!(
             "找不到 {}：{}",
             provider.label(),
@@ -356,12 +371,12 @@ fn detect_in(
     directories.extend(extra_directories);
     let mut seen = HashSet::new();
     for directory in directories {
-        if !seen.insert(normalized_path_key(&directory)) {
+        if !directory.is_absolute() || !seen.insert(normalized_path_key(&directory)) {
             continue;
         }
         for name in candidate_names(provider) {
             let candidate = directory.join(name);
-            if candidate.is_file() {
+            if is_executable(&candidate) {
                 return std::fs::canonicalize(&candidate).ok().or(Some(candidate));
             }
         }
@@ -555,6 +570,26 @@ mod tests {
         assert!(!selected_missing(&config));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_path_or_non_executable_cannot_shadow_the_installed_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        let relative = PathBuf::from(format!("cli-relative-{}", std::process::id()));
+        std::fs::create_dir(&relative).unwrap();
+        let file = relative.join("codex");
+        std::fs::write(&file, b"fixture").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let absolute = relative.canonicalize().unwrap();
+        let blocked = detect_in(BrainProvider::Codex, None, vec![absolute.clone()]);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let unsafe_path = detect_in(BrainProvider::Codex, None, vec![relative.clone()]);
+        let found = detect_in(BrainProvider::Codex, None, vec![absolute.clone()]);
+        std::fs::remove_dir_all(relative).unwrap();
+        assert!(blocked.is_none());
+        assert!(unsafe_path.is_none());
+        assert_eq!(found, Some(absolute.join("codex")));
+    }
+
     #[test]
     fn detection_uses_exact_provider_filename_and_path_order() {
         let root = std::env::temp_dir().join(format!(
@@ -567,6 +602,12 @@ mod tests {
         std::fs::create_dir_all(&second).unwrap();
         let name = candidate_names(BrainProvider::Claude)[0].clone();
         std::fs::write(second.join(&name), b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(second.join(&name), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
         std::fs::write(second.join(format!("not-{name}")), b"fixture").unwrap();
         let path = std::env::join_paths([&first, &second]).unwrap();
         let found = detect_in(BrainProvider::Claude, Some(&path), vec![]).unwrap();
@@ -583,6 +624,12 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let name = candidate_names(BrainProvider::Grok)[0].clone();
         std::fs::write(root.join(&name), b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.join(&name), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
         let empty = OsString::new();
         assert!(detect_in(BrainProvider::Grok, Some(&empty), vec![root.clone()]).is_some());
         let _ = std::fs::remove_dir_all(root);
