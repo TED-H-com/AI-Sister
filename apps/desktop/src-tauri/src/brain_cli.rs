@@ -21,6 +21,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 const JOB_IDLE: u8 = 0;
 const JOB_ACTIVE: u8 = 1;
 const JOB_CANCELLING: u8 = 2;
+const JOB_FINISHING: u8 = 3;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BrainCliView {
@@ -63,6 +64,19 @@ impl BusyClaim {
         slot.compare_exchange(JOB_IDLE, JOB_ACTIVE, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| "另一個 CLI 登入或測試正在進行".to_owned())?;
         Ok(Self(Arc::clone(slot)))
+    }
+    // Once this wins, a late cancel cannot promise that the saved selection
+    // will remain unchanged. Keep the slot until the config transaction ends.
+    fn finish_probe(&self) -> Result<(), String> {
+        self.0
+            .compare_exchange(
+                JOB_ACTIVE,
+                JOB_FINISHING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(|_| ())
+            .map_err(|_| "測試已取消；原本的大腦沒有改".to_owned())
     }
 }
 
@@ -151,6 +165,7 @@ pub fn connect(
     )?;
     finish_step(provider, "登入", &login)?;
     probe(provider, sister_executable, &executable, &state)?;
+    claim.finish_probe()?;
 
     sister_core::config::Config::update(config_path, |config| {
         config.set_brain_cli_from_page(
@@ -182,6 +197,7 @@ pub fn test_selected(config_path: &Path, claim: BusyClaim) -> Result<BrainCliOut
     let (provider, provider_executable) = parse_bridge_args(args)
         .ok_or_else(|| "目前的大腦不是這一版接好的 CLI；請重新選一個".to_owned())?;
     probe(provider, Path::new(command), &provider_executable, &state)?;
+    claim.finish_probe()?;
     drop(claim);
     Ok(BrainCliOutcome {
         provider: provider.id(),
@@ -578,6 +594,22 @@ mod tests {
         let clean = clean_version(&dirty);
         assert!(!clean.contains('\r'));
         assert!(clean.chars().count() <= 96);
+    }
+
+    #[test]
+    fn a_successful_probe_and_an_accepted_cancel_cannot_both_win() {
+        let slot = Arc::new(AtomicU8::new(JOB_IDLE));
+        let first = begin(&slot).unwrap();
+        assert!(cancel(&slot));
+        assert!(first.finish_probe().is_err());
+        drop(first);
+
+        let second = begin(&slot).unwrap();
+        second.finish_probe().unwrap();
+        assert!(!cancel(&slot));
+        assert!(begin(&slot).is_err());
+        drop(second);
+        assert!(begin(&slot).is_ok());
     }
 
     #[test]
