@@ -1525,7 +1525,16 @@ fn write_config(
         // 內容寫進去之前先收到只有自己能讀，再照原檔的權限放開。
         options.mode(0o600);
     }
-    let mut file = options.open(&temp).map_err(Unsaved::Untouched)?;
+    let opened = options.open(&temp);
+    #[cfg(unix)]
+    let (opened, original) = match (opened, original) {
+        // 這個目錄不讓我們放新檔，原檔卻寫得進去：改寫原檔。
+        (Err(error), Some(original)) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return rewrite_in_place(original, write);
+        }
+        other => other,
+    };
+    let mut file = opened.map_err(Unsaved::Untouched)?;
     #[cfg(unix)]
     let original = match original {
         Some(original) => match carried_by_replacement(&original, &file) {
@@ -1594,7 +1603,8 @@ impl Owner {
 }
 
 /// 換上去的新檔只帶得走權限位元。原檔另有名字、擁有者或群組不同、或掛著 ACL 時，
-/// 換檔會讓能讀寫它的人跟著變。
+/// 換檔會讓能讀寫它的人跟著變。新檔從目錄的預設 ACL 繼承到一份時也一樣：
+/// 原檔沒有的那幾筆，換上去就多了。
 #[cfg(unix)]
 fn carried_by_replacement(original: &File, replacement: &File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
@@ -1603,13 +1613,18 @@ fn carried_by_replacement(original: &File, replacement: &File) -> io::Result<boo
         metadata.nlink(),
         Owner::of(&metadata),
         Owner::of(&replacement.metadata()?),
-        has_acl(original),
+        has_acl(original) || has_acl(replacement),
     ))
 }
 
 #[cfg(unix)]
-fn replacement_carries(links: u64, original: Owner, replacement: Owner, has_acl: bool) -> bool {
-    links == 1 && original == replacement && !has_acl
+fn replacement_carries(
+    links: u64,
+    original: Owner,
+    replacement: Owner,
+    either_has_acl: bool,
+) -> bool {
+    links == 1 && original == replacement && !either_has_acl
 }
 
 /// 問不出來就當成有：寧可改寫原檔，也不要換掉一份可能掛著 ACL 的檔案。
@@ -1642,14 +1657,26 @@ fn has_acl(_file: &File) -> bool {
 }
 
 /// alpha.171 以前的寫法：同一個 inode，擁有者、ACL 與其他名字都留著。
-/// 清空之後才出的錯，不能再說原設定沒有改變。
+///
+/// 從頭蓋過去，寫完才把舊檔多出來的尾巴切掉；不先清空。空檔是合法的設定，
+/// 錄製中重讀到它，排除清單會整份換成預設值。這條路仍然不是一次換上：寫到一半時
+/// 讀的人可能讀到新舊接在一起的一份。
+/// 一個位元組都還沒寫就失敗，原設定沒有動；寫進去之後才出的錯不能再這樣說。
 #[cfg(unix)]
 fn rewrite_in_place(
     mut file: File,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<(), Unsaved> {
-    file.set_len(0).map_err(Unsaved::Untouched)?;
-    write(&mut file)
+    use std::io::Seek;
+    if let Err(error) = write(&mut file) {
+        // 位置還在開頭就是什麼都沒寫進去；問不到位置時不能這樣說。
+        return Err(match file.stream_position() {
+            Ok(0) => Unsaved::Untouched(error),
+            _ => Unsaved::Interrupted(error),
+        });
+    }
+    file.stream_position()
+        .and_then(|end| file.set_len(end))
         .and_then(|()| file.flush())
         .and_then(|()| file.sync_all())
         .map_err(Unsaved::Interrupted)
@@ -2199,6 +2226,91 @@ mod tests {
         std::fs::remove_dir_all(other).unwrap();
     }
 
+    /// 就地改寫的任何一刻都不能是空檔：空檔是合法的設定，讀到的人會拿到預設值。
+    #[cfg(unix)]
+    #[test]
+    fn an_in_place_rewrite_never_shows_an_empty_file_and_cuts_the_old_tail() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = config_test_dir("no-empty");
+        let other = config_test_dir("no-empty-other");
+        let path = dir.join("config.toml");
+        let original: &[u8] = b"[privacy]\nexcluded_apps = ['keep-me-out', 'and-me']\n";
+        std::fs::write(&path, original).unwrap();
+        std::fs::hard_link(&path, other.join("alias.toml")).unwrap();
+        let inode = path.metadata().unwrap().ino();
+
+        let shorter: &[u8] = b"[privacy]\nexcluded_apps = ['keep-me-out']\n";
+        let mut seen_before_writing = None;
+        write_config(&path, |file| {
+            seen_before_writing = Some(std::fs::read(&path)?);
+            file.write_all(shorter)
+        })
+        .unwrap();
+        assert_eq!(seen_before_writing.as_deref(), Some(original));
+        assert_eq!(std::fs::read(&path).unwrap(), shorter);
+        // 前提：這一趟走的是就地改寫，不是換檔。
+        let metadata = path.metadata().unwrap();
+        assert_eq!((metadata.ino(), metadata.nlink()), (inode, 2));
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(other).unwrap();
+    }
+
+    /// 就地改寫一個位元組都還沒寫就失敗：原設定真的沒有動，訊息也這樣說。
+    #[cfg(unix)]
+    #[test]
+    fn an_in_place_rewrite_that_fails_before_writing_reports_the_original_untouched() {
+        let dir = config_test_dir("unwritten");
+        let other = config_test_dir("unwritten-other");
+        let path = dir.join("config.toml");
+        let original = b"[brain]\ncommand = 'old'\n";
+        std::fs::write(&path, original).unwrap();
+        std::fs::hard_link(&path, other.join("alias.toml")).unwrap();
+
+        let error = write_config(&path, |_| Err(io::ErrorKind::StorageFull.into())).unwrap_err();
+        assert!(matches!(error, Unsaved::Untouched(_)), "{error:?}");
+        assert!(error.into_error().to_string().contains("原設定沒有改變"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(other).unwrap();
+    }
+
+    /// 設定檔所在的目錄不讓我們放新檔，檔案本身卻寫得進去：alpha.171 存得了，現在也要。
+    #[cfg(unix)]
+    #[test]
+    fn config_in_a_directory_that_refuses_new_files_is_rewritten_in_place() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let dir = config_test_dir("sealed");
+        let sealed = dir.join("sealed");
+        std::fs::create_dir(&sealed).unwrap();
+        let target = sealed.join("config.toml");
+        std::fs::write(&target, b"[brain]\ncommand = 'old'\n").unwrap();
+        let path = dir.join("config.toml");
+        symlink("sealed/config.toml", &path).unwrap();
+        let seal = |mode| std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(mode));
+        seal(0o500).unwrap();
+        if File::create(sealed.join("probe")).is_ok() {
+            // root 不受目錄權限管，這個情境在它身上不存在。
+            seal(0o700).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let inode = target.metadata().unwrap().ino();
+
+        let saved = Config::update(&path, |config| {
+            config.set_brain_cli_from_page("new".into(), vec![]);
+            Ok(())
+        });
+        seal(0o700).unwrap();
+        saved.unwrap();
+        assert!(path.is_symlink());
+        assert_eq!(Config::load(&target).unwrap().brain.command, "new");
+        assert_eq!(target.metadata().unwrap().ino(), inode);
+        assert_eq!(std::fs::read_dir(&sealed).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_replacement_is_used_only_when_it_carries_everything_the_original_has() {
@@ -2233,27 +2345,20 @@ mod tests {
         assert!(acl_answer(Some(None)));
     }
 
-    /// 權限位元一樣是 0640，但擁有群組在 ACL 裡沒有任何權限：換成一份沒有 ACL 的
-    /// 0640 新檔，那個群組就讀得到了。
     #[cfg(target_os = "linux")]
-    #[test]
-    fn config_with_an_acl_is_rewritten_in_place_and_keeps_the_acl() {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::MetadataExt;
+    const ACCESS_ACL: &std::ffi::CStr = c"system.posix_acl_access";
+    #[cfg(target_os = "linux")]
+    const DEFAULT_ACL: &std::ffi::CStr = c"system.posix_acl_default";
 
-        const NAME: &std::ffi::CStr = c"system.posix_acl_access";
-        let dir = config_test_dir("acl");
-        let path = dir.join("config.toml");
-        std::fs::write(&path, b"[brain]\ncommand = 'old'\n").unwrap();
-        let file = OpenOptions::new().write(true).open(&path).unwrap();
-        assert!(!has_acl(&file));
-        // version 2；每筆是 tag、權限、id：owner rw-、擁有群組 ---、
-        // 具名群組 r--、mask r--、其他人 ---。
+    /// version 2；每筆是 tag、權限、id：owner rw-、擁有群組 ---、具名群組 r--、
+    /// mask r--、其他人 ---。
+    #[cfg(target_os = "linux")]
+    fn acl_with_a_named_group(gid: u32) -> Vec<u8> {
         let mut acl = 2u32.to_le_bytes().to_vec();
         for (tag, permissions, id) in [
             (0x01u16, 6u16, u32::MAX),
             (0x04, 0, u32::MAX),
-            (0x08, 4, file.metadata().unwrap().gid()),
+            (0x08, 4, gid),
             (0x10, 4, u32::MAX),
             (0x20, 0, u32::MAX),
         ] {
@@ -2261,24 +2366,75 @@ mod tests {
             acl.extend(permissions.to_le_bytes());
             acl.extend(id.to_le_bytes());
         }
-        // SAFETY: 名稱以 NUL 結尾，緩衝區與長度來自同一個 Vec。
+        acl
+    }
+
+    /// 存進去了回 `true`；這個檔案系統存不了 ACL 回 `false`。
+    #[cfg(target_os = "linux")]
+    fn store_acl(on: &File, name: &std::ffi::CStr, acl: &[u8]) -> bool {
+        use std::os::fd::AsRawFd;
+        // SAFETY: 名稱以 NUL 結尾，緩衝區與長度來自同一個 slice。
         let set = unsafe {
             libc::fsetxattr(
-                file.as_raw_fd(),
-                NAME.as_ptr(),
+                on.as_raw_fd(),
+                name.as_ptr(),
                 acl.as_ptr().cast(),
                 acl.len(),
                 0,
             )
         };
-        if set != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOTSUP) {
+        let error = io::Error::last_os_error();
+        if set != 0 && error.raw_os_error() == Some(libc::ENOTSUP) {
+            return false;
+        }
+        assert_eq!(set, 0, "{error}");
+        true
+    }
+
+    /// 檔案上那份 ACL 的原始位元組；沒有就是 `None`。
+    #[cfg(target_os = "linux")]
+    fn stored_acl(on: &File, name: &std::ffi::CStr) -> Option<Vec<u8>> {
+        use std::os::fd::AsRawFd;
+        let mut buffer = vec![0u8; 256];
+        // SAFETY: 名稱以 NUL 結尾，緩衝區與長度來自同一個 Vec。
+        let size = unsafe {
+            libc::fgetxattr(
+                on.as_raw_fd(),
+                name.as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        if size < 0 {
+            let error = io::Error::last_os_error();
+            assert_eq!(error.raw_os_error(), Some(libc::ENODATA), "{error}");
+            return None;
+        }
+        buffer.truncate(size as usize);
+        Some(buffer)
+    }
+
+    /// 掛著 ACL 的設定檔：存檔之後還是同一個 inode，那份 ACL 一個位元組都沒變。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_with_an_acl_is_rewritten_in_place_and_keeps_the_acl() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = config_test_dir("acl");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, b"[brain]\ncommand = 'old'\n").unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(!has_acl(&file));
+        let acl = acl_with_a_named_group(file.metadata().unwrap().gid());
+        if !store_acl(&file, ACCESS_ACL, &acl) {
             // 這個暫存檔案系統存不了 ACL；那就沒有 ACL 可以弄丟。
             assert!(!has_acl(&file));
             std::fs::remove_dir_all(dir).unwrap();
             return;
         }
-        assert_eq!(set, 0, "{}", io::Error::last_os_error());
         assert!(has_acl(&file));
+        let before = stored_acl(&file, ACCESS_ACL);
+        assert!(before.is_some());
         let inode = file.metadata().unwrap().ino();
         drop(file);
 
@@ -2289,7 +2445,42 @@ mod tests {
         .unwrap();
         assert_eq!(Config::load(&path).unwrap().brain.command, "new");
         assert_eq!(path.metadata().unwrap().ino(), inode);
-        assert!(has_acl(&File::open(&path).unwrap()));
+        assert_eq!(stored_acl(&File::open(&path).unwrap(), ACCESS_ACL), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 原檔沒有 ACL，目錄卻有預設 ACL：新檔一建立就繼承一份，換上去會讓那個
+    /// 具名群組讀得到原本讀不到的設定檔。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_is_rewritten_in_place_when_a_new_file_would_inherit_an_acl() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = config_test_dir("inherited-acl");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, b"[brain]\ncommand = 'old'\n").unwrap();
+        let folder = File::open(&dir).unwrap();
+        let acl = acl_with_a_named_group(folder.metadata().unwrap().gid());
+        if !store_acl(&folder, DEFAULT_ACL, &acl) {
+            // 這個暫存檔案系統存不了 ACL；新檔也就繼承不到。
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        // 前提：在這個目錄新建的檔案真的會帶著 ACL，而原檔沒有。
+        let probe = dir.join("probe");
+        assert!(has_acl(&File::create(&probe).unwrap()));
+        std::fs::remove_file(probe).unwrap();
+        assert_eq!(stored_acl(&File::open(&path).unwrap(), ACCESS_ACL), None);
+        let inode = path.metadata().unwrap().ino();
+
+        Config::update(&path, |config| {
+            config.set_brain_cli_from_page("new".into(), vec![]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(Config::load(&path).unwrap().brain.command, "new");
+        assert_eq!(path.metadata().unwrap().ino(), inode);
+        assert_eq!(stored_acl(&File::open(&path).unwrap(), ACCESS_ACL), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
