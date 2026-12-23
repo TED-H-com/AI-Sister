@@ -6364,30 +6364,35 @@ fn usage_public_status_set(
     reaction_enabled: sister_core::config::UsageResetReactionEnabled,
     local_sessions_enabled: sister_core::config::UsageLocalSessionsEnabled,
     local_sessions_dir: String,
+    ticket: sister_usage::SaveTicket,
     app: tauri::AppHandle,
     shell: tauri::State<'_, Shell>,
 ) -> Result<usage_status::UsageStatusView, String> {
-    let _saving = shell
-        .usage
-        .saving
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // 進行中的查詢先作廢，設定才寫下去。
-    usage_status::discard_in_flight(&shell.usage);
-    let was_enabled = config_path().ok().and_then(|path| {
-        sister_core::config::Config::load(&path)
-            .ok()
-            .map(|config| config.shell.usage.public_status_enabled)
-    });
-    usage_status::set_from_page(
-        enabled,
-        reaction_enabled,
-        local_sessions_enabled,
-        local_sessions_dir,
-    )?;
-    // 寫完再作廢一次，並等連線結束。夾在中間開始的查詢讀到的是舊設定；少了這一步，
-    // 它會在「已關閉」回給使用者之後才連出去。
-    usage_status::stop_intent(&shell.usage);
+    let mut was_enabled = None;
+    let saved = usage_status::save_in_order(&shell.usage, ticket, || {
+        was_enabled = config_path().ok().and_then(|path| {
+            sister_core::config::Config::load(&path)
+                .ok()
+                .map(|config| config.shell.usage.public_status_enabled)
+        });
+        usage_status::set_from_page(
+            enabled,
+            reaction_enabled,
+            local_sessions_enabled,
+            local_sessions_dir,
+        )
+    })?;
+    if saved == usage_status::Saved::Superseded {
+        // 這一筆是舊值，沒有寫：回現在的樣子。
+        return Ok(usage_status::read_view(
+            &shell.usage,
+            shell.data_dir.as_deref(),
+            usage_is_stopped(&shell),
+        ));
+    }
+    // 等連線結束才回答。少了這一步，被作廢的那一趟會在「已關閉」回給使用者之後才
+    // 連出去。
+    usage_status::wait_for_transport(&shell.usage);
     let stopped = usage_is_stopped(&shell);
     if enabled.get() && !stopped {
         let generation = shell.usage.generation.load(Ordering::Acquire);

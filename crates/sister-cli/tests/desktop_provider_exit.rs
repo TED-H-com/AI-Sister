@@ -6,7 +6,7 @@ const USAGE: &str = include_str!("../../../apps/desktop/src-tauri/src/usage_stat
 /// 會等連線結束的兩支 usage 函式。
 const WAITS_ON_TRANSPORT: [&str; 2] = [
     "usage_status::refresh_blocking(",
-    "usage_status::stop_intent(",
+    "usage_status::wait_for_transport(",
 ];
 
 /// `include_str!` 讀的是磁碟上的位元組，而 Windows 的 checkout 是 CRLF。
@@ -68,8 +68,13 @@ fn tray_enqueues_stop_before_anything_that_can_wait() {
     for (at, call) in later {
         assert!(send < at, "{call} 排在全停前面");
     }
-    // 會等連線結束的那一支不能出現在系統匣這條路上。
-    assert!(!dispatch.contains("usage_status::stop_intent("));
+    // 會等的都不能出現在系統匣這條路上：等連線的兩支，和握著鎖寫設定的存檔。
+    for call in WAITS_ON_TRANSPORT
+        .into_iter()
+        .chain(["usage_status::save_in_order("])
+    {
+        assert!(!dispatch.contains(call), "{call}");
+    }
     for call in [
         "shell.cli_status.cancel()",
         "usage_status::discard_in_flight(",
@@ -78,7 +83,7 @@ fn tray_enqueues_stop_before_anything_that_can_wait() {
         assert!(dispatch.contains(call), "{call}");
     }
     assert!(!usage_body("discard_in_flight").contains(".lock()"));
-    let waiting = usage_body("stop_intent");
+    let waiting = usage_body("wait_for_transport");
     assert!(waiting.contains(".transition") && waiting.contains(".lock()"));
 }
 
@@ -92,29 +97,64 @@ fn every_usage_command_that_waits_on_a_transport_runs_off_the_main_thread() {
     }
 }
 
-/// 關掉看板之後不能再有查詢連出去，被作廢的查詢也不能把結果存下來。這幾件事靠的
-/// 都是先後次序，而桌面 crate 自己的測試只在 Windows CI 上執行。
+/// 關掉看板之後不能再有查詢連出去，連續幾筆存檔也不能把對方的查詢作廢掉。這幾件事
+/// 靠的都是先後次序。`save_in_order` 做了什麼由桌面 crate 自己的測試量；command 怎麼
+/// 接它、鎖握到哪裡，那邊量不到，而且那一段只有 Windows CI 編得到。
 #[test]
-fn a_usage_settings_save_invalidates_before_and_after_it_writes() {
-    let save = body("usage_public_status_set");
+fn a_usage_settings_save_writes_in_order_then_waits_before_it_answers() {
     let once = |source: &str, call: &str| {
         assert_eq!(source.matches(call).count(), 1, "{call}");
         source.find(call).unwrap()
     };
-    let discard = once(&save, "usage_status::discard_in_flight(");
+
+    let save = body("usage_public_status_set");
+    let ordered = once(&save, "usage_status::save_in_order(&shell.usage,ticket,||{");
     let write = once(&save, "usage_status::set_from_page(");
-    let wait = once(&save, "usage_status::stop_intent(");
+    let written = once(&save, "})?;");
+    let superseded = once(
+        &save,
+        "ifsaved==usage_status::Saved::Superseded{returnOk(usage_status::read_view(",
+    );
+    let wait = once(&save, "usage_status::wait_for_transport(");
+    let branch = once(&save, "ifenabled.get()&&!stopped{");
     let capture = once(&save, "shell.usage.generation.load(");
-    // 寫之前先作廢；寫完再作廢一次並等連線；之後才抄下自己那一趟的世代。
-    assert!(discard < write && write < wait && wait < capture);
+    let refresh = once(&save, "usage_status::refresh_blocking(");
+    // 設定在排到之後才寫；沒寫的那一筆不等連線就回去；等完連線才分「開著」和「關了」
+    // 兩條路，所以關掉的那一條也等；等完才抄下自己那一趟的世代。
+    let steps = [
+        ordered, write, written, superseded, wait, branch, capture, refresh,
+    ];
+    assert!(steps.is_sorted(), "{steps:?}");
+    // 作廢只從 `save_in_order` 走。command 在等完之後自己再作廢一次的話，被作廢的是
+    // 下一筆存檔的查詢。
+    assert!(!save.contains("discard_in_flight("));
 
-    // 先作廢再等：等完才作廢的話，剛結束的那一趟會被當成有效的。
-    let stop = usage_body("stop_intent");
-    assert!(once(&stop, "discard_in_flight(runtime)") < once(&stop, ".transition"));
+    let queue = usage_body("save_in_order");
+    let lock = once(&queue, "letmutsaving=runtime.saving.lock()");
+    let refuse = once(
+        &queue,
+        "if!saving.admit(ticket){returnOk(Saved::Superseded);}",
+    );
+    let discards: Vec<_> = queue
+        .match_indices("discard_in_flight(runtime);")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(discards.len(), 2, "{queue}");
+    let write = once(&queue, "write()?;");
+    let steps = [lock, refuse, discards[0], write, discards[1]];
+    assert!(steps.is_sorted(), "{steps:?}");
+    // 鎖握到函式結束：中途放掉的話，寫完那一次作廢就落在鎖外。也不在鎖裡等連線。
+    for early in ["drop(", ".transition", "wait_for_transport("] {
+        assert!(!queue.contains(early), "{early}");
+    }
 
-    // 排到自己才讀狀態檔，前一趟存回去的結果才算得進來。
+    // 排到自己才讀狀態檔，而且一路握到結束：前一趟存回去的結果才算得進來。
     let refresh = usage_body("refresh_blocking");
-    assert!(once(&refresh, "runtime.admission.lock()") < once(&refresh, "DedupStore::load("));
+    assert!(
+        once(&refresh, "let_admission=runtime.admission.lock()")
+            < once(&refresh, "DedupStore::load(")
+    );
+    assert!(!refresh.contains("drop(_admission"));
 }
 
 /// 被作廢的查詢交回畫面之前要重問全停：作廢它的可能正是全停，也可能只是設定頁存檔。
@@ -147,7 +187,12 @@ fn an_invalidated_usage_query_asks_the_stop_state_again_before_it_answers() {
 /// 上面那條曾經在 Linux 綠、在 Windows 紅。
 #[test]
 fn a_crlf_checkout_is_read_the_same_as_an_lf_one() {
-    for (source, function) in [(MAIN, "dispatch_master_stop_menu"), (USAGE, "stop_intent")] {
+    for (source, function) in [
+        (MAIN, "dispatch_master_stop_menu"),
+        (MAIN, "usage_public_status_set"),
+        (USAGE, "save_in_order"),
+        (USAGE, "wait_for_transport"),
+    ] {
         let lf = normalized(source);
         let crlf = lf.replace('\n', "\r\n");
         assert!(crlf.contains("\r\n") && !lf.contains('\r'));
