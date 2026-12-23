@@ -160,6 +160,36 @@ fn write_regular_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     .write_all(bytes)
 }
 
+/// 設定頁一次存檔的編號：哪一次開啟的設定頁，那一頁送出的第幾筆。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct SaveTicket {
+    page: u64,
+    sequence: u64,
+}
+
+/// 設定頁的存檔照送出的順序算數，不照排到的順序。
+///
+/// 每一筆都帶著四格完整的值，而原生端不在主執行緒上處理它們：兩筆同時在路上時，
+/// 較早送出的那筆可能較晚排到。讓它寫下去，留在設定檔裡的就不是他最後選的那一份。
+#[derive(Debug, Default)]
+pub struct SaveOrder {
+    last: Option<SaveTicket>,
+}
+
+impl SaveOrder {
+    /// 這一筆該不該寫。同一頁裡比它晚送出的已經排到過，就不寫。
+    /// 換了一頁（設定視窗重開）從頭算起：序號是每一頁自己數的。
+    pub fn admit(&mut self, ticket: SaveTicket) -> bool {
+        let superseded = self
+            .last
+            .is_some_and(|last| last.page == ticket.page && ticket.sequence <= last.sequence);
+        if !superseded {
+            self.last = Some(ticket);
+        }
+        !superseded
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefreshRequest {
     pub enabled: bool,
@@ -1285,6 +1315,47 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(loaded, Ok(store));
         assert_eq!(names, [std::ffi::OsString::from(STORE_FILE_NAME)]);
+    }
+
+    fn ticket(page: u64, sequence: u64) -> SaveTicket {
+        SaveTicket { page, sequence }
+    }
+
+    #[test]
+    fn saves_from_one_page_count_in_the_order_they_were_sent() {
+        let mut order = SaveOrder::default();
+        assert!(order.admit(ticket(7, 1)));
+        assert!(order.admit(ticket(7, 2)));
+        // 第 4 筆先排到，第 3 筆晚到：晚到的舊值不寫。
+        assert!(order.admit(ticket(7, 4)));
+        assert!(!order.admit(ticket(7, 3)));
+        // 同一筆不寫第二次；被擋下的那一筆也沒有把紀錄往回撥。
+        assert!(!order.admit(ticket(7, 4)));
+        assert!(order.admit(ticket(7, 5)));
+    }
+
+    /// 序號是每一頁自己從 1 數的。設定視窗重開之後的第一筆不能被上一頁的序號擋掉。
+    #[test]
+    fn a_reopened_page_starts_its_own_count() {
+        let mut order = SaveOrder::default();
+        assert!(order.admit(ticket(7, 5)));
+        assert!(order.admit(ticket(8, 1)));
+        assert!(!order.admit(ticket(8, 1)));
+        assert!(order.admit(ticket(8, 2)));
+    }
+
+    /// 設定頁送來的就是這個形狀；頁碼最大到 JavaScript 的安全整數。
+    #[test]
+    fn a_ticket_is_read_from_what_the_page_sends() {
+        let sent = r#"{"page":9007199254740990,"sequence":2}"#;
+        assert_eq!(
+            serde_json::from_str::<SaveTicket>(sent).unwrap(),
+            ticket(9_007_199_254_740_990, 2)
+        );
+        // 兩格不能對調：對調之後同一頁的下一筆會被當成另一頁。
+        let mut order = SaveOrder::default();
+        assert!(order.admit(serde_json::from_str(sent).unwrap()));
+        assert!(!order.admit(ticket(9_007_199_254_740_990, 1)));
     }
 
     #[test]
