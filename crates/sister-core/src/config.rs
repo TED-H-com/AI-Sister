@@ -1465,7 +1465,15 @@ fn config_destination(path: &Path) -> io::Result<(PathBuf, Option<File>)> {
             Ok(meta) if meta.is_symlink() => path = path.with_file_name(path.read_link()?),
             Ok(meta) if meta.is_file() => {
                 // 即使目錄可寫，也不能靠換檔繞過原設定檔的寫入權限。
-                let original = OpenOptions::new().write(true).open(&path)?;
+                let open = || OpenOptions::new().write(true).open(&path);
+                #[cfg(windows)]
+                let original = crate::retry::briefly(
+                    crate::retry::Budget::REPLACE,
+                    crate::retry::sharing_violation,
+                    open,
+                )?;
+                #[cfg(not(windows))]
+                let original = open()?;
                 return Ok((path, Some(original)));
             }
             Ok(_) => return Err(io::ErrorKind::InvalidInput.into()),
@@ -1548,7 +1556,16 @@ fn write_config(
         file.sync_all()?;
         drop(file);
         // 換檔是最後一步。成功後不能再回報「原設定沒有改變」。
-        std::fs::rename(&temp, &destination)
+        let replace = || std::fs::rename(&temp, &destination);
+        // 掃毒與索引服務會短暫打開剛寫完的檔案。
+        #[cfg(windows)]
+        return crate::retry::briefly(
+            crate::retry::Budget::REPLACE,
+            crate::retry::held_by_another_process,
+            replace,
+        );
+        #[cfg(not(windows))]
+        replace()
     })();
     if result.is_err() {
         // 回報的是寫入為什麼沒完成；暫存檔刪不掉不蓋過那個原因。

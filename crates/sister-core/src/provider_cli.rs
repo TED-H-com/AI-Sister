@@ -284,7 +284,18 @@ impl PrivateWorkspace {
 
 impl Drop for PrivateWorkspace {
     fn drop(&mut self) {
-        if let Err(error) = cleanup(&self.path, self.marker.as_deref()) {
+        let remove = || cleanup(&self.path, self.marker.as_deref());
+        // 被 Job Object 終止的行程還要一點時間才放掉這個目錄。事後清掃別人留下的
+        // 目錄不走這條：那裡刪不掉就等下一次呼叫。
+        #[cfg(windows)]
+        let removed = crate::retry::briefly(
+            crate::retry::Budget::REMOVE_WORKSPACE,
+            crate::retry::held_by_another_process,
+            remove,
+        );
+        #[cfg(not(windows))]
+        let removed = remove();
+        if let Err(error) = removed {
             report_cleanup_error(error);
         }
     }
