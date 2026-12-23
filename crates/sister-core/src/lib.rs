@@ -49,6 +49,8 @@ pub mod redact;
 pub mod replay;
 pub mod retention;
 pub mod retrieval;
+#[cfg(any(windows, test))]
+mod retry;
 pub mod reviewer;
 pub mod screen_check;
 pub mod segment;

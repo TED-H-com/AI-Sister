@@ -10,7 +10,8 @@
 
 use anyhow::{Context, Result};
 use fs4::{FileExt, TryLockError};
-use std::fs::{File, Metadata, OpenOptions};
+use sister_hands::master_stop::opened_handle_is_regular;
+use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -795,6 +796,15 @@ struct ControlLock {
     _file: File,
 }
 
+#[cfg(unix)]
+impl Drop for ControlLock {
+    fn drop(&mut self) {
+        // close 只會在最後一份 fd 關閉時解除 flock。別讓同時啟動的子行程
+        // 把已結束的交易延長到 exec，讓不排隊的 stop 觀測誤判為忙碌。
+        let _ = FileExt::unlock(&self._file);
+    }
+}
+
 impl ControlLock {
     fn acquire(data_dir: &Path) -> Result<Self> {
         let (file, path) = Self::open(data_dir)?;
@@ -861,21 +871,6 @@ impl ControlLock {
         );
         Ok((file, path))
     }
-}
-
-fn opened_handle_is_regular(metadata: &Metadata) -> bool {
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return false;
-        }
-    }
-    true
 }
 
 #[cfg(test)]
@@ -958,6 +953,23 @@ mod tests {
             || consent_revoke_barrier(data_dir),
             |seen| *seen != ConsentRevokeBarrier::Uncheckable,
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_transaction_ends_even_with_an_inherited_descriptor() {
+        let dir = Tmp::new("inherited");
+        request_stop(&dir.0).unwrap();
+        let writer = ControlLock::acquire(&dir.0).unwrap();
+        // fork 到 exec 之間，子行程仍握有指向同一 open file description 的 fd。
+        let inherited = writer._file.try_clone().unwrap();
+        assert_eq!(stop_intent(&dir.0), StopIntent::Uncheckable);
+        drop(writer);
+        assert_eq!(
+            stop_intent(&dir.0),
+            StopIntent::Pending(StopReason::Requested)
+        );
+        drop(inherited);
     }
 
     #[test]

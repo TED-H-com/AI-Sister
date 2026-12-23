@@ -141,6 +141,12 @@ class WebsiteBuildTests(unittest.TestCase):
             csp = r'http-equiv="Content-Security-Policy"\s+content="([^"]+)"'
             self.assertEqual(one(csp, en), one(csp, zh))
             self.assertIn("script-src 'self'", one(csp, zh))
+            self.assertNotIn("frame-ancestors", one(csp, zh))  # 只有 HTTP header 能設定
+            for page, html in (("index.html", zh), ("en/index.html", en)):
+                icon = one(r'<link rel="icon"[^>]* href="([^"]+)"', html)
+                self.assertTrue(((output / page).parent / icon).samefile(
+                    output / "assets/personas/chatgpt.webp"
+                ))
 
             alternates = r'<link rel="alternate" hreflang="([^"]+)" href="([^"]+)"'
             expected = {
@@ -225,6 +231,63 @@ class WebsiteBuildTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "發布白名單不符"):
                     MODULE.build(output, source=source)
                 self.assertFalse(output.exists())
+
+    def test_language_links_check_the_destination_fragment(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            source = pathlib.Path(raw) / "source"
+            shutil.copytree(MODULE.SOURCE, source)
+            page = source / "en/index.html"
+            html = page.read_text(encoding="utf-8").replace(
+                'href="../"', 'href="../?from=en#privacy"'
+            )
+            page.write_text(html, encoding="utf-8")
+            MODULE.build(pathlib.Path(raw) / "valid", source=source)
+
+            # The English source still contains #privacy. Only its target lost it.
+            zh = source / "index.html"
+            zh.write_text(zh.read_text(encoding="utf-8").replace(
+                'id="privacy"', 'id="privacy-zh"'
+            ).replace('href="#privacy"', 'href="#privacy-zh"'), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"en/index.html.*index.html#privacy"):
+                MODULE.build(pathlib.Path(raw) / "invalid", source=source)
+
+    def check_references(self, en: str, zh: str = "") -> None:
+        pages = {"en/index.html": en, "index.html": zh}
+        with tempfile.TemporaryDirectory() as raw:
+            output = pathlib.Path(raw)
+            (output / "en").mkdir()
+            for name, html in pages.items():
+                (output / name).write_text(html, encoding="utf-8")
+            MODULE.check_references(output, "en/index.html", pages)
+
+    def test_empty_src_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, r"en/index\.html.*src.*空"):
+            self.check_references('<img src="">')
+
+    def test_empty_href_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, r"en/index\.html.*href.*空"):
+            self.check_references('<a href="">連結</a>')
+
+    def test_same_page_fragment_is_accepted(self) -> None:
+        self.check_references('<a href="#privacy">隱私</a><section id="privacy"></section>')
+
+    def test_commented_id_cannot_satisfy_a_link(self) -> None:
+        with self.assertRaisesRegex(ValueError, r"en/index\.html.*index\.html#privacy"):
+            self.check_references(
+                '<a href="../#privacy">隱私</a>', '<!-- <section id="privacy"> -->'
+            )
+
+    def test_commented_references_are_ignored(self) -> None:
+        self.check_references('<!-- <a href="#missing"><img src="missing.webp"></a> -->')
+
+    def test_single_quoted_attributes_are_checked(self) -> None:
+        self.check_references(
+            '<a href="../#privacy">隱私</a>', "<section id='privacy'></section>"
+        )
+        with self.assertRaisesRegex(ValueError, r"#missing 在同一頁找不到 id"):
+            self.check_references("<a href='#missing'>連結</a>")
+        with self.assertRaisesRegex(ValueError, r"output 裡沒有的檔案：missing\.webp"):
+            self.check_references("<img src='missing.webp' />")
 
     def test_existing_output_is_never_overwritten(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

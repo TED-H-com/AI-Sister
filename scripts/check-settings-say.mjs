@@ -95,6 +95,8 @@ function brainView(selected = null, { busy = false, custom = false } = {}) {
       installed: id !== "gemini",
       version: versions[id],
       selected: id === selected,
+      can_connect: id !== "gemini",
+      alternative: null,
     })),
   };
 }
@@ -241,6 +243,9 @@ async function open({
   onAzureConfigSet,
   onAzureKeySet,
   onAzureKeyDelete,
+  onUsageSet,
+  onUsageRead,
+  onUsageRefresh,
   onLocalTtsRead,
   onLocalTtsConfigSet,
   onBrainRead,
@@ -529,58 +534,72 @@ async function open({
               azureState.enabled && azureState.region !== null && azureState.consented === true;
             return { ...azureState };
           case "usage_status_read":
+            // hook 拿到 `read`，決定什麼時候回、回的是那一刻存下的樣子。
+            if (onUsageRead) return onUsageRead(() => ({ ...usageState }));
             return { ...usageState };
-          case "usage_public_status_set":
-            usageState = {
-              ...usageState,
-              enabled: arg.enabled,
-              reaction_enabled: arg.reactionEnabled,
-              local_sessions_enabled: arg.localSessionsEnabled,
-              local_sessions_dir: arg.localSessionsDir,
-              served_from: arg.enabled ? "network" : "disabled",
-              board_live: false,
+          case "usage_public_status_set": {
+            const store = () => {
+              usageState = {
+                ...usageState,
+                enabled: arg.enabled,
+                reaction_enabled: arg.reactionEnabled,
+                local_sessions_enabled: arg.localSessionsEnabled,
+                local_sessions_dir: arg.localSessionsDir,
+                served_from: arg.enabled ? "network" : "disabled",
+                board_live: false,
+              };
+              return { ...usageState };
             };
-            return { ...usageState };
-          case "usage_public_status_refresh":
-            if (usageState.stopped) {
-              return { ...usageState, served_from: "stopped", fetch_error: null };
-            }
-            if (!usageState.enabled) {
-              return { ...usageState, served_from: "disabled" };
-            }
-            usageState = {
-              ...usageState,
-              served_from: "network",
-              board_live: true,
-              fetch_error: null,
-              products: [
-                {
-                  id: "codex",
-                  name: "Codex",
-                  reset: "confirmed",
-                  event_id: "codex:2026-09-12",
-                  announced_at: "2026-09-12T03:20:36.000Z",
-                  public_event_count: 32,
-                  forecast_p24: 0,
-                  forecast_p48: 0.27,
-                  forecast_basis: "empirical",
-                },
-              ],
-              local_products: [
-                {
-                  id: "codex",
-                  name: "Codex",
-                  observed_tokens: 125,
-                  remaining_tokens: null,
-                  observed_at_unix_ms: 1_757_644_836_000,
-                  quota_used_percent: 12,
-                  quota_window_minutes: 300,
-                  quota_resets_at_unix: 1783800000,
-                  provenance: "codex-session-jsonl",
-                },
-              ],
+            // hook 拿到 `store`，決定什麼時候真的存（或乾脆不存、丟錯）。
+            if (onUsageSet) return onUsageSet(arg, store);
+            return store();
+          }
+          case "usage_public_status_refresh": {
+            // hook 拿到 `refresh`，決定什麼時候回；回的是送出那一刻查到的樣子。
+            const refresh = () => {
+              if (usageState.stopped) {
+                return { ...usageState, served_from: "stopped", fetch_error: null };
+              }
+              if (!usageState.enabled) {
+                return { ...usageState, served_from: "disabled" };
+              }
+              usageState = {
+                ...usageState,
+                served_from: "network",
+                board_live: true,
+                fetch_error: null,
+                products: [
+                  {
+                    id: "codex",
+                    name: "Codex",
+                    reset: "confirmed",
+                    event_id: "codex:2026-09-12",
+                    announced_at: "2026-09-12T03:20:36.000Z",
+                    public_event_count: 32,
+                    forecast_p24: 0,
+                    forecast_p48: 0.27,
+                    forecast_basis: "empirical",
+                  },
+                ],
+                local_products: [
+                  {
+                    id: "codex",
+                    name: "Codex",
+                    observed_tokens: 125,
+                    remaining_tokens: null,
+                    observed_at_unix_ms: 1_757_644_836_000,
+                    quota_used_percent: 12,
+                    quota_window_minutes: 300,
+                    quota_resets_at_unix: 1783800000,
+                    provenance: "codex-session-jsonl",
+                  },
+                ],
+              };
+              return { ...usageState };
             };
-            return { ...usageState };
+            if (onUsageRefresh) return onUsageRefresh(refresh);
+            return refresh();
+          }
           case "azure_tts_key_delete":
             if (onAzureKeyDelete) {
               return onAzureKeyDelete(
@@ -1376,6 +1395,54 @@ console.log("⑯ᵈ 登入成功才獨立保存，不經頁尾 settings_write");
   check("未選、未同意、已可用三種狀態沒有混在一起", unique.size === 3, four);
 }
 
+{
+  const moved = { ...brainView("codex"), selected_missing: true };
+  const p = await open({ brain: moved, cloud: true });
+  const action = p.node("[data-brain-codex-action]");
+  check("安裝位置變動不再顯示已接好", !p.brainSay().includes("已接好") &&
+    p.brainSay().includes("重新連接") && p.node("[data-brain-test]").disabled, p.brainSay());
+  check("沒有自動改用新路徑", calls(p, "brain_cli_connect").length === 0 &&
+    !action.disabled && action.textContent === "重新連接", p.invokes);
+  await p.act("[data-brain-codex-action]");
+  check("重新連接後能再測試", calls(p, "brain_cli_connect").length === 1 &&
+    !p.node("[data-brain-test]").disabled && p.brainSay().includes("測通"), p.brainSay());
+  const gone = await open({ brain: { ...brainView("gemini"), selected_missing: true }, cloud: true });
+  check("已移除的 CLI 不會說自己已接好", gone.brainSay().includes("找不到") &&
+    gone.node("[data-brain-gemini-action]").disabled && gone.node("[data-brain-test]").disabled, gone.brainSay());
+}
+
+console.log("⑯ᵉ 目前的大腦和另找到的 CLI 分開顯示");
+{
+  const saved = brainView("codex");
+  const codex = saved.providers.find((provider) => provider.selected);
+  codex.version = "codex-A";
+  codex.alternative = { version: "codex-B" };
+  const p = await open({ brain: saved, cloud: true });
+  const status = p.node("[data-brain-codex-status]").textContent;
+  check("已選用顯示原版本，另列新位置的版本",
+    status.startsWith("已選用 · codex-A") && status.includes("另找到 codex-B") &&
+    p.node("[data-brain-codex-action]").textContent.includes("改用"), status);
+  await p.act("[data-brain-test]");
+  check("仍能測試原連線，沒有自動改用另一份", calls(p, "brain_cli_test").length === 1 &&
+    calls(p, "brain_cli_connect").length === 0 && p.brainSay().includes("測試通過"), p.invokes);
+
+  codex.can_connect = false;
+  codex.alternative = null;
+  const offPath = await open({ brain: saved, cloud: true });
+  const original = offPath.node("[data-brain-codex-status]").textContent;
+  check("原檔還在但 PATH 找不到時，已接好不會配上未安裝",
+    original === "已選用 · codex-A" && offPath.brainSay().includes("已接好") &&
+    !offPath.node("[data-brain-test]").disabled && offPath.node("[data-brain-codex-action]").disabled,
+    [original, offPath.brainSay()]);
+  codex.installed = false;
+  delete codex.can_connect;
+  delete codex.alternative;
+  const legacy = await open({ brain: saved, cloud: true });
+  check("選用中的卡片不會因偵測不到就顯示未安裝",
+    !legacy.node("[data-brain-codex-status]").textContent.includes("未安裝") &&
+    legacy.brainSay().includes("已接好"), legacy.brainSay());
+}
+
 console.log("⑰ 已選的大腦可以單獨測試");
 {
   const p = await open({ brain: brainView("grok") });
@@ -1435,6 +1502,95 @@ console.log("⑰ᶜ CLI 登入、測試、取消都只接受 trusted click");
     held.node("[data-brain-claude-status]").textContent,
   );
   check("取消結果沒有被正在取消覆蓋", held.brainSay().includes("登入已取消"), held.brainSay());
+}
+
+// 由測試逐份交回 IPC 回條，等這一輪 promise 都處理完才看畫面。
+function pendingBrainReply() {
+  let resolve, reject;
+  const promise = new Promise((ok, fail) => {
+    resolve = ok;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+const drainBrainReplies = () => new Promise((done) => setImmediate(done));
+
+console.log("⑰ᵈ 重連期間重讀，取消後要能再操作");
+{
+  const connect = pendingBrainReply();
+  let busy = false;
+  const p = await open({
+    brain: { ...brainView("codex"), selected_missing: true },
+    onBrainRead: (current) => ({ ...current, busy }),
+    onBrainConnect: () => {
+      busy = true;
+      return connect.promise;
+    },
+    onBrainCancel: () => true,
+  });
+  await p.act("[data-brain-codex-action]");
+  await p.reload();
+  check("重連中讀到忙碌，仍可取消", busy && calls(p, "brain_cli_read").length === 2 &&
+    p.node("[data-brain-claude-action]").disabled && !p.node("[data-brain-cancel]").hidden, p.invokes);
+  await p.act("[data-brain-cancel]");
+  check("先收到取消回條時仍在等登入結束", p.brainSay().includes("正在取消") &&
+    calls(p, "brain_cli_cancel").length === 1, p.brainSay());
+  busy = false;
+  connect.reject(new Error("登入已取消；原本的大腦沒有改"));
+  await drainBrainReplies();
+  check("重讀後取消會再取狀態，收起取消鍵並恢復重連",
+    calls(p, "brain_cli_read").length === 3 && p.node("[data-brain-cancel]").hidden &&
+    !p.node("[data-brain-codex-action]").disabled && !p.node("[data-brain-claude-action]").disabled &&
+    p.node("[data-brain-test]").disabled && p.brainSay().includes("登入已取消"), [p.brainSay(), p.invokes]);
+}
+
+console.log("⑰ᵉ 取消回條晚於登入結束");
+{
+  const connect = pendingBrainReply();
+  const cancel = pendingBrainReply();
+  const p = await open({
+    brain: brainView("claude"),
+    onBrainConnect: () => connect.promise,
+    onBrainCancel: () => cancel.promise,
+  });
+  await p.act("[data-brain-codex-action]");
+  await p.act("[data-brain-cancel]");
+  connect.reject(new Error("登入已取消；原本的大腦沒有改"));
+  await drainBrainReplies();
+  const final = p.brainSay();
+  check("取消回條還沒到就顯示登入結果", calls(p, "brain_cli_cancel").length === 1 &&
+    final.includes("登入已取消") && p.node("[data-brain-cancel]").hidden, final);
+  cancel.resolve(true);
+  await drainBrainReplies();
+  const say = p.node("[data-brain-say]");
+  check("晚到的取消回條不能蓋掉登入結果", p.brainSay() === final &&
+    say.classList.contains("bad") && !say.classList.contains("ok") &&
+    !p.node("[data-brain-test]").disabled, p.brainSay());
+}
+
+console.log("⑰ᶠ 測試完成後才收到重讀時的忙碌狀態");
+{
+  const test = pendingBrainReply();
+  const stale = pendingBrainReply();
+  let testing = false;
+  const p = await open({
+    brain: brainView("claude"),
+    onBrainRead: (current) => testing ? stale.promise : current,
+    onBrainTest: () => {
+      testing = true;
+      return test.promise;
+    },
+  });
+  await p.act("[data-brain-test]");
+  await p.reload();
+  testing = false;
+  test.resolve({ label: "Claude Code", brain: brainView("claude") });
+  await drainBrainReplies();
+  stale.resolve(brainView("claude", { busy: true }));
+  await drainBrainReplies();
+  check("過期的重讀不會鎖住測試或抹掉結果", calls(p, "brain_cli_read").length === 2 &&
+    p.brainSay().includes("測試通過") && !p.node("[data-brain-test]").disabled &&
+    p.node("[data-brain-cancel]").hidden, [p.brainSay(), p.invokes]);
 }
 
 console.log("⑱ 頁尾儲存不會用較早讀到的值蓋掉 CLI 選擇");
@@ -3480,6 +3636,697 @@ console.log("㉛ Usage 開關、停止、錯誤與公開重置不把剩餘畫成
   );
 }
 
+console.log("㉛ˢ 用量設定每一下都立刻送出，帶著這一頁的編號與順序；亂序的回覆和讀取不把舊值畫回去");
+// 原生端拿 ticket 的 (page, sequence) 擋下同一頁比較舊的存檔。這一頁要做到：每一下
+// 立刻送；回覆不照順序回來時，只有最新那筆重畫控制項；讀取期間碰過存檔的回覆不畫。
+// 存檔回覆、讀取、看板查詢全都扣住，由測試決定何時、以什麼順序放行；`tick()` 只讓
+// 已經放行的那一步跑完。
+async function openHeldUsage() {
+  const held = [];
+  const counts = { pending: 0, max: 0, settled: 0 };
+  // `hold = true` 之後送出的讀取／查詢扣在 `held` 裡；回的是送出那一刻的樣子。
+  const reads = { hold: false, held: [], released: 0 };
+  const boards = { hold: false, held: [], released: 0 };
+  const hold = (bag, snap) =>
+    new Promise((resolve, reject) => {
+      bag.held.push({
+        snap,
+        ok() {
+          bag.released++;
+          resolve(snap);
+        },
+        fail(message) {
+          bag.released++;
+          reject(new Error(message));
+        },
+      });
+    });
+  // 被後面那筆擋下的存檔，原生端回的是當下存著的樣子。這裡回得更舊：這一筆自己的
+  // 四格，店裡存的不動。頁面連這種晚到的舊回覆都不能畫回去。
+  const viewOf = (arg) => ({
+    ...USAGE_OFF,
+    enabled: arg.enabled,
+    reaction_enabled: arg.reactionEnabled,
+    local_sessions_enabled: arg.localSessionsEnabled,
+    local_sessions_dir: arg.localSessionsDir,
+    served_from: arg.enabled ? "network" : "disabled",
+  });
+  const p = await open({
+    onUsageRead: (read) => (reads.hold ? hold(reads, read()) : read()),
+    onUsageRefresh: (refresh) => (boards.hold ? hold(boards, refresh()) : refresh()),
+    onUsageSet: (arg, store) => {
+      counts.pending++;
+      counts.max = Math.max(counts.max, counts.pending);
+      return new Promise((resolve, reject) => {
+        held.push({
+          arg: structuredClone(arg),
+          stored: null,
+          ok() {
+            counts.pending--;
+            counts.settled++;
+            this.stored = store();
+            resolve(this.stored);
+          },
+          stale() {
+            counts.pending--;
+            counts.settled++;
+            this.stored = viewOf(this.arg);
+            resolve(this.stored);
+          },
+          fail(message) {
+            counts.pending--;
+            counts.settled++;
+            reject(new Error(message));
+          },
+        });
+      });
+    },
+  });
+  return {
+    p,
+    held,
+    counts,
+    reads,
+    boards,
+    readCount: () => calls(p, "usage_status_read").length,
+    sets: () => calls(p, "usage_public_status_set"),
+    publicBox: p.node("[data-usage-public-enabled]"),
+    reactionBox: p.node("[data-usage-reaction]"),
+    localBox: p.node("[data-usage-local-enabled]"),
+    dirBox: p.node("[data-usage-local-dir]"),
+    refreshDisabled: () => p.node("[data-usage-refresh]").disabled,
+    text: () => p.node("[data-usage-state]").textContent,
+  };
+}
+
+const usageControls = (h) => ({
+  enabled: h.publicBox.checked,
+  reactionEnabled: h.reactionBox.checked,
+  localSessionsEnabled: h.localBox.checked,
+  localSessionsDir: h.dirBox.value,
+});
+const usageSent = (arg) => ({
+  enabled: arg.enabled,
+  reactionEnabled: arg.reactionEnabled,
+  localSessionsEnabled: arg.localSessionsEnabled,
+  localSessionsDir: arg.localSessionsDir,
+});
+const sameUsage = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+{
+  // 三下連續的改動，第一筆一直沒回。
+  const h = await openHeldUsage();
+  const { p, held, counts, sets, text } = h;
+  const seen = [];
+  h.publicBox.checked = true;
+  seen.push(usageControls(h));
+  const acted1 = await p.act("[data-usage-public-enabled]", { event: "change" });
+  h.localBox.checked = true;
+  h.dirBox.value = "D:\\codex-sessions";
+  seen.push(usageControls(h));
+  const acted2 = await p.act("[data-usage-local-dir]", { event: "change" });
+  h.publicBox.checked = false;
+  seen.push(usageControls(h));
+  const acted3 = await p.act("[data-usage-public-enabled]", { event: "change" });
+  check(
+    "前提：三下都是真人的 change，三下的控制項各不相同，送出途中一筆都沒回",
+    acted1 && acted2 && acted3 && new Set(seen.map((s) => JSON.stringify(s))).size === 3 && counts.settled === 0,
+    { acted: [acted1, acted2, acted3], seen, settled: counts.settled },
+  );
+  check(
+    "第一筆沒回之前，三下都已經送到原生端",
+    sets().length === 3 && held.length === 3 && counts.pending === 3 && counts.max === 3,
+    { sets: sets().length, pending: counts.pending, max: counts.max },
+  );
+  check(
+    "每一筆帶的四格是那一下當時控制項的樣子，照他改的順序",
+    held.length === 3 && held.every((one, i) => sameUsage(usageSent(one.arg), seen[i])),
+    { sent: held.map(({ arg }) => usageSent(arg)), seen },
+  );
+  const tickets = held.map(({ arg }) => arg.ticket);
+  check(
+    "三筆的 ticket 是同一個 page（安全整數），sequence 依送出順序是 1、2、3",
+    tickets.length === 3 &&
+      tickets.every((t) => Number.isSafeInteger(t?.page) && t.page === tickets[0].page) &&
+      tickets.every((t, i) => t.sequence === i + 1),
+    tickets,
+  );
+
+  // 較舊那筆在最新那筆還沒回時先回來。
+  const textBefore = text();
+  held[0]?.ok();
+  await tick();
+  check(
+    "前提：較舊那筆真的回來了，存下的公開看板是開",
+    counts.settled === 1 && held[0]?.stored?.enabled === true,
+    { settled: counts.settled, stored: held[0]?.stored?.enabled },
+  );
+  check(
+    "較舊那筆在後面還沒回時回來不重畫：控制項留在他最後選的",
+    sameUsage(usageControls(h), seen[2]) && text() === textBefore,
+    { controls: usageControls(h), textBefore, now: text() },
+  );
+  held[1]?.ok();
+  held[2]?.ok();
+  await tick();
+  check(
+    "全部回來後畫面是最後一下，沒有說沒存好",
+    counts.pending === 0 &&
+      sameUsage(usageControls(h), seen[2]) &&
+      text().includes("公開看板關閉") &&
+      !text().includes("沒有存好"),
+    { controls: usageControls(h), text: text() },
+  );
+}
+
+{
+  // 兩扇分開開的設定頁；回覆插在中間也不影響順序。
+  const a = await openHeldUsage();
+  a.publicBox.checked = true;
+  await a.p.act("[data-usage-public-enabled]", { event: "change" });
+  const b = await openHeldUsage();
+  b.publicBox.checked = true;
+  await b.p.act("[data-usage-public-enabled]", { event: "change" });
+  a.held[0]?.ok();
+  await tick();
+  a.reactionBox.checked = true;
+  await a.p.act("[data-usage-reaction]", { event: "change" });
+  a.publicBox.checked = false;
+  await a.p.act("[data-usage-public-enabled]", { event: "change" });
+  const pageA = a.held.map(({ arg }) => arg.ticket?.page);
+  const seqA = a.held.map(({ arg }) => arg.ticket?.sequence);
+  const pageB = b.held[0]?.arg.ticket?.page;
+  check(
+    "前提：a 頁送了三筆（中間回過一筆），b 頁送了一筆",
+    a.held.length === 3 && a.counts.settled === 1 && b.held.length === 1,
+    { a: a.held.length, b: b.held.length },
+  );
+  check(
+    "分開開的兩頁帶不同的 page",
+    Number.isSafeInteger(pageA[0]) && Number.isSafeInteger(pageB) && pageA[0] !== pageB,
+    { pageA, pageB },
+  );
+  check(
+    "同一頁每一筆的 page 不變，sequence 都比前一筆大",
+    pageA.every((page) => page === pageA[0]) &&
+      seqA.every((s, i) => Number.isSafeInteger(s) && (i === 0 || s > seqA[i - 1])),
+    { pageA, seqA },
+  );
+}
+
+{
+  // 回覆倒過來：最新那筆先回，較舊那筆後到。
+  const h = await openHeldUsage();
+  const { p, held, counts, boards, text } = h;
+  h.publicBox.checked = true;
+  await p.act("[data-usage-public-enabled]", { event: "change" });
+  h.reactionBox.checked = true;
+  await p.act("[data-usage-reaction]", { event: "change" });
+  held[1]?.ok();
+  await tick();
+  const latestText = text();
+  check(
+    "最新那筆先回來就畫：公開看板開、角色反應開，沒有說沒存好",
+    counts.settled === 1 &&
+      h.publicBox.checked === true &&
+      h.reactionBox.checked === true &&
+      h.refreshDisabled() === false &&
+      !latestText.includes("沒有存好"),
+    { settled: counts.settled, controls: usageControls(h), text: latestText },
+  );
+  held[0]?.stale();
+  await tick();
+  check(
+    "前提：較舊那筆後來真的回來了，帶的是角色反應關",
+    counts.settled === 2 && held[0]?.stored?.enabled === true && held[0]?.stored?.reaction_enabled === false,
+    { settled: counts.settled, stored: held[0]?.stored },
+  );
+  check(
+    "較舊那筆晚到不重畫：控制項和字都還是最新那筆",
+    text() === latestText && h.publicBox.checked === true && h.reactionBox.checked === true,
+    { controls: usageControls(h), text: text() },
+  );
+  boards.hold = true;
+  const queried = await p.act("[data-usage-refresh]");
+  boards.held[0]?.fail("連線逾時");
+  await tick();
+  check(
+    "前提：重新查詢真的送出又失敗了",
+    queried === true && boards.released === 1 && text().includes("公開看板沒有查到：連線逾時"),
+    { queried, released: boards.released, text: text() },
+  );
+  check(
+    "查詢失敗畫回記下的樣子：是最新那筆存下的角色反應開，不是晚到那筆的關",
+    h.publicBox.checked === true && h.reactionBox.checked === true,
+    usageControls(h),
+  );
+}
+
+{
+  // 最新那筆失敗，較舊那筆先存好了。
+  const h = await openHeldUsage();
+  const { p, held, counts, text } = h;
+  h.publicBox.checked = true;
+  await p.act("[data-usage-public-enabled]", { event: "change" });
+  h.reactionBox.checked = true;
+  await p.act("[data-usage-reaction]", { event: "change" });
+  held[0]?.ok();
+  await tick();
+  check(
+    "前提：較舊那筆存好（公開看板開、角色反應關），最新那筆在路上",
+    counts.pending === 1 && held[0]?.stored?.enabled === true && held[0]?.stored?.reaction_enabled === false,
+    { pending: counts.pending, stored: held[0]?.stored },
+  );
+  held[1]?.fail("寫不進去");
+  await tick();
+  check(
+    "最新那筆失敗：畫出沒有存好，控制項是真正存下的公開看板開、角色反應關",
+    text().includes("用量設定沒有存好：寫不進去") &&
+      h.publicBox.checked === true &&
+      h.reactionBox.checked === false &&
+      h.refreshDisabled() === false,
+    { text: text(), controls: usageControls(h) },
+  );
+}
+
+{
+  // 最新那筆先失敗回來，較舊那筆（真的存下了）後到。
+  const h = await openHeldUsage();
+  const { p, held, counts, text } = h;
+  h.publicBox.checked = true;
+  await p.act("[data-usage-public-enabled]", { event: "change" });
+  h.reactionBox.checked = true;
+  await p.act("[data-usage-reaction]", { event: "change" });
+  held[1]?.fail("寫不進去");
+  await tick();
+  check(
+    "最新那筆先失敗：馬上畫出沒有存好，控制項回到原本存下的公開看板關",
+    counts.pending === 1 &&
+      text().includes("用量設定沒有存好：寫不進去") &&
+      h.publicBox.checked === false &&
+      h.reactionBox.checked === false,
+    { pending: counts.pending, text: text(), controls: usageControls(h) },
+  );
+  held[0]?.ok();
+  await tick();
+  check(
+    "前提：較舊那筆後來存好了，存下的公開看板是開",
+    counts.pending === 0 && held[0]?.stored?.enabled === true && held[0]?.stored?.reaction_enabled === false,
+    { pending: counts.pending, stored: held[0]?.stored },
+  );
+  check(
+    "較舊那筆回來後控制項換成真正存下的公開看板開，沒有存好那句還在",
+    h.publicBox.checked === true &&
+      h.reactionBox.checked === false &&
+      h.refreshDisabled() === false &&
+      text().includes("用量設定沒有存好：寫不進去"),
+    { text: text(), controls: usageControls(h) },
+  );
+}
+
+{
+  // 較舊那筆沒存好，最新那筆還在路上：最新那筆帶著四格完整的值，由它說話。
+  const h = await openHeldUsage();
+  const { p, held, counts, text } = h;
+  h.publicBox.checked = true;
+  await p.act("[data-usage-public-enabled]", { event: "change" });
+  h.reactionBox.checked = true;
+  await p.act("[data-usage-reaction]", { event: "change" });
+  const chosen = usageControls(h);
+  const textBefore = text();
+  held[0]?.fail("寫不進去");
+  await tick();
+  check(
+    "前提：較舊那筆真的失敗回來了，最新那筆還在路上",
+    counts.settled === 1 && counts.pending === 1,
+    counts,
+  );
+  check(
+    "較舊那筆沒存好、最新那筆還在路上：不說沒存好，控制項留在他最後選的",
+    text() === textBefore && !text().includes("沒有存好") && sameUsage(usageControls(h), chosen),
+    { textBefore, now: text(), controls: usageControls(h), chosen },
+  );
+  held[1]?.ok();
+  await tick();
+  check(
+    "最新那筆存好後畫的是它存下的公開看板開、角色反應開，沒有說沒存好",
+    counts.pending === 0 &&
+      h.publicBox.checked === true &&
+      h.reactionBox.checked === true &&
+      !text().includes("沒有存好"),
+    { text: text(), controls: usageControls(h) },
+  );
+}
+
+{
+  // 倒過來：最新那筆先存好，較舊那筆後來才失敗回來。
+  const h = await openHeldUsage();
+  const { p, held, counts, text } = h;
+  h.publicBox.checked = true;
+  await p.act("[data-usage-public-enabled]", { event: "change" });
+  h.reactionBox.checked = true;
+  await p.act("[data-usage-reaction]", { event: "change" });
+  held[1]?.ok();
+  await tick();
+  const savedText = text();
+  check(
+    "前提：最新那筆存好畫上去了，較舊那筆還在路上",
+    counts.settled === 1 &&
+      counts.pending === 1 &&
+      h.publicBox.checked === true &&
+      h.reactionBox.checked === true &&
+      !savedText.includes("沒有存好"),
+    { counts, text: savedText, controls: usageControls(h) },
+  );
+  held[0]?.fail("寫不進去");
+  await tick();
+  check("前提：較舊那筆後來真的失敗回來了", counts.settled === 2 && counts.pending === 0, counts);
+  check(
+    "較舊那筆晚到的失敗不說話：卡上還是最新那筆存下的",
+    text() === savedText && h.publicBox.checked === true && h.reactionBox.checked === true,
+    { savedText, now: text(), controls: usageControls(h) },
+  );
+}
+
+{
+  // 存檔途中略過的事件：最後一筆回來才補讀一次，不是最新那筆回來時。
+  const h = await openHeldUsage();
+  const { p, held, counts, readCount, text } = h;
+  let before = readCount();
+  await p.emit("usage-status-changed");
+  check("前提：沒有存檔在路上時，usage-status-changed 會重讀一次", readCount() === before + 1, {
+    reads: readCount() - before,
+  });
+  h.publicBox.checked = true;
+  await p.act("[data-usage-public-enabled]", { event: "change" });
+  h.reactionBox.checked = true;
+  await p.act("[data-usage-reaction]", { event: "change" });
+  before = readCount();
+  await p.emit("usage-status-changed");
+  await p.emit("usage-status-changed");
+  check(
+    "兩筆都沒回時事件進來兩次，一次都不讀，控制項留在他選的",
+    counts.pending === 2 && readCount() === before && h.publicBox.checked === true && h.reactionBox.checked === true,
+    { pending: counts.pending, reads: readCount() - before },
+  );
+  held[1]?.ok();
+  await tick();
+  check(
+    "最新那筆回來、較舊那筆還在路上：還不補讀",
+    counts.settled === 1 && counts.pending === 1 && readCount() === before,
+    { settled: counts.settled, reads: readCount() - before },
+  );
+  // 全停在較舊那筆途中落地。
+  p.setUsage({ ...held[1]?.stored, stopped: true, served_from: "stopped" });
+  held[0]?.stale();
+  await tick();
+  check(
+    "最後一筆回來後補讀剛好一次，畫的是讀回來的全停",
+    counts.pending === 0 &&
+      readCount() === before + 1 &&
+      text().includes("全停中") &&
+      h.refreshDisabled() === true &&
+      h.publicBox.checked === true &&
+      h.reactionBox.checked === true,
+    { reads: readCount() - before, text: text(), controls: usageControls(h) },
+  );
+}
+
+{
+  // 沒有事件、也沒有被丟掉的讀取：存檔回來後不多讀。
+  const h = await openHeldUsage();
+  const { p, held, counts, readCount } = h;
+  h.publicBox.checked = true;
+  await p.act("[data-usage-public-enabled]", { event: "change" });
+  h.reactionBox.checked = true;
+  await p.act("[data-usage-reaction]", { event: "change" });
+  const before = readCount();
+  held[0]?.ok();
+  held[1]?.ok();
+  await tick();
+  check("前提：兩筆存檔都回來了", counts.settled === 2 && counts.pending === 0, counts);
+  check("存檔途中沒有事件也沒有丟掉的讀取，回來後不多讀", readCount() === before, {
+    reads: readCount() - before,
+  });
+}
+
+{
+  // 補讀送出去還沒回，他又改了一格；補讀回來時不蓋他的新選擇，新的那筆存完再補讀一次。
+  const h = await openHeldUsage();
+  const { p, held, counts, reads, readCount } = h;
+  h.publicBox.checked = true;
+  await p.act("[data-usage-public-enabled]", { event: "change" });
+  await p.emit("usage-status-changed");
+  reads.hold = true;
+  const before = readCount();
+  held[0]?.ok();
+  await tick();
+  check(
+    "前提：第一筆（開）存好，補讀已送出、扣著沒回",
+    held[0]?.stored?.enabled === true && readCount() === before + 1 && reads.held.length === 1,
+    { reads: readCount() - before, heldReads: reads.held.length },
+  );
+  h.publicBox.checked = false;
+  await p.act("[data-usage-public-enabled]", { event: "change" });
+  reads.held[0]?.ok();
+  await tick();
+  check(
+    "補讀回來時新的一筆還在路上：不重畫，勾選框留在他選的關",
+    reads.released === 1 && counts.pending === 1 && held[1]?.arg.enabled === false && h.publicBox.checked === false,
+    { released: reads.released, controls: usageControls(h) },
+  );
+  reads.hold = false;
+  const beforeSecond = readCount();
+  held[1]?.ok();
+  await tick();
+  check(
+    "新的一筆存完後再補讀一次，畫面和存下的一致：公開看板關",
+    counts.pending === 0 &&
+      held[1]?.stored?.enabled === false &&
+      readCount() === beforeSecond + 1 &&
+      h.publicBox.checked === false &&
+      h.refreshDisabled() === true,
+    { reads: readCount() - beforeSecond, controls: usageControls(h) },
+  );
+}
+
+// 公開看板開著存好、畫面也是開，然後扣住一次讀取：讀到的是「開」。
+async function usageReadBeforeSave() {
+  const h = await openHeldUsage();
+  h.p.setUsage({ enabled: true });
+  await h.p.emit("usage-status-changed");
+  h.reads.hold = true;
+  const before = h.readCount();
+  await h.p.emit("usage-status-changed");
+  check(
+    "前提：公開看板開著，讀取已送出、扣著沒回，讀到的是開",
+    h.publicBox.checked === true &&
+      h.readCount() === before + 1 &&
+      h.reads.held.length === 1 &&
+      h.reads.held[0].snap.enabled === true,
+    { publicChecked: h.publicBox.checked, reads: h.readCount() - before, held: h.reads.held.length },
+  );
+  return h;
+}
+
+{
+  // 存檔之前送出的讀取，在存檔成功之後才回來。
+  const h = await usageReadBeforeSave();
+  const { p, held, counts, reads, readCount, text } = h;
+  h.publicBox.checked = false;
+  await p.act("[data-usage-public-enabled]", { event: "change" });
+  held[0]?.ok();
+  await tick();
+  check(
+    "前提：關掉的那筆存好了，畫面是關",
+    counts.pending === 0 && held[0]?.stored?.enabled === false && h.publicBox.checked === false,
+    { pending: counts.pending, stored: held[0]?.stored?.enabled },
+  );
+  const before = readCount();
+  reads.held[0]?.ok();
+  await tick();
+  check("前提：存檔之前送出的讀取真的晚到了", reads.released === 1, reads.released);
+  check(
+    "晚到的讀取不畫：公開看板留在關",
+    h.publicBox.checked === false && h.refreshDisabled() === true && text().includes("公開看板關閉"),
+    { controls: usageControls(h), text: text() },
+  );
+  check("存檔成功之後丟掉晚到的讀取，不多讀", readCount() === before, { reads: readCount() - before });
+  reads.hold = false;
+  h.reactionBox.checked = true;
+  await p.act("[data-usage-reaction]", { event: "change" });
+  check(
+    "下一下無關的改動，送出的公開看板是關",
+    held.length === 2 && held[1]?.arg.enabled === false && held[1]?.arg.reactionEnabled === true,
+    held.map(({ arg }) => usageSent(arg)),
+  );
+}
+
+{
+  // 同一個情境，但存檔失敗：晚到的讀取丟掉，馬上重讀一次。
+  const h = await usageReadBeforeSave();
+  const { p, held, counts, reads, readCount, text } = h;
+  h.publicBox.checked = false;
+  await p.act("[data-usage-public-enabled]", { event: "change" });
+  held[0]?.fail("寫不進去");
+  await tick();
+  check(
+    "前提：關掉的那筆沒存好，畫面說沒存好",
+    counts.pending === 0 && text().includes("用量設定沒有存好：寫不進去"),
+    { pending: counts.pending, text: text() },
+  );
+  // 原生端真正的樣子：公開看板還開著，而且全停在這時落地。
+  p.setUsage({ enabled: true, stopped: true, served_from: "stopped" });
+  const before = readCount();
+  reads.held[0]?.ok();
+  await tick();
+  check("前提：存檔之前送出的讀取真的晚到了，讀到的不是全停", reads.released === 1 && reads.held[0].snap.stopped === false, {
+    released: reads.released,
+  });
+  check(
+    "沒存好之後丟掉晚到的讀取，馬上重讀剛好一次",
+    readCount() === before + 1 && reads.held.length === 2,
+    { reads: readCount() - before, held: reads.held.length },
+  );
+  reads.held[1]?.ok();
+  await tick();
+  check(
+    "重讀畫出真正存下的樣子（全停：查詢鍵灰掉；公開看板開），沒有存好那句還在",
+    text().includes("用量設定沒有存好：寫不進去") &&
+      h.refreshDisabled() === true &&
+      h.publicBox.checked === true,
+    { text: text(), controls: usageControls(h) },
+  );
+}
+
+{
+  // 存檔途中按「重新查詢」，查詢在存檔回來之後才回。
+  const h = await openHeldUsage();
+  const { p, held, counts, boards, readCount, text } = h;
+  p.setUsage({ enabled: true });
+  await p.emit("usage-status-changed");
+  h.reactionBox.checked = true;
+  await p.act("[data-usage-reaction]", { event: "change" });
+  boards.hold = true;
+  const queried = await p.act("[data-usage-refresh]");
+  check(
+    "前提：查詢在存檔途中送出、扣著，查到的角色反應是存檔之前的關",
+    queried === true && counts.pending === 1 && boards.held.length === 1 && boards.held[0].snap.reaction_enabled === false,
+    { queried, pending: counts.pending, held: boards.held.length },
+  );
+  held[0]?.ok();
+  await tick();
+  const savedText = text();
+  const before = readCount();
+  boards.held[0]?.ok();
+  await tick();
+  check(
+    "前提：查詢在存檔存好之後才回",
+    boards.released === 1 && counts.pending === 0 && held[0]?.stored?.reaction_enabled === true,
+    { released: boards.released, pending: counts.pending },
+  );
+  check(
+    "存檔途中送出的查詢晚到不重畫：角色反應留在開，也不多讀",
+    h.reactionBox.checked === true && text() === savedText && readCount() === before,
+    { controls: usageControls(h), savedText, now: text(), reads: readCount() - before },
+  );
+}
+
+{
+  // 最後一筆沒存好、途中略過了一個事件，補讀也失敗：兩件事都要留在那一行。
+  const h = await openHeldUsage();
+  const { p, held, counts, reads, readCount, text } = h;
+  h.reactionBox.checked = true;
+  await p.act("[data-usage-reaction]", { event: "change" });
+  const before = readCount();
+  await p.emit("usage-status-changed");
+  reads.hold = true;
+  held[0]?.fail("寫不進去");
+  await tick();
+  check(
+    "前提：沒存好的那筆回來後補讀已送出",
+    counts.pending === 0 && readCount() === before + 1 && reads.held.length === 1,
+    { reads: readCount() - before, held: reads.held.length },
+  );
+  reads.held[0]?.fail("讀不到");
+  await tick();
+  const line = text();
+  check("前提：補讀真的失敗回來了", reads.released === 1, reads.released);
+  check(
+    "補讀也失敗：那一行先說沒有存好，再說問不到用量狀態",
+    line.includes("用量設定沒有存好：寫不進去") &&
+      line.includes("問不到用量狀態：讀不到") &&
+      line.indexOf("用量設定沒有存好") < line.indexOf("問不到用量狀態"),
+    line,
+  );
+}
+
+{
+  // 最後一筆沒存好，途中又略過了一個事件：補讀重畫整張卡，沒存好那句話要留著。
+  const h = await openHeldUsage();
+  const { p, held, counts, readCount, text } = h;
+  h.publicBox.checked = true;
+  await p.act("[data-usage-public-enabled]", { event: "change" });
+  held[0]?.ok();
+  await tick();
+  check(
+    "前提：公開看板開著存好了，查詢鍵按得下去",
+    held[0]?.stored?.enabled === true && h.refreshDisabled() === false,
+    { stored: held[0]?.stored?.enabled, refreshDisabled: h.refreshDisabled() },
+  );
+  h.reactionBox.checked = true;
+  await p.act("[data-usage-reaction]", { event: "change" });
+  const before = readCount();
+  await p.emit("usage-status-changed");
+  // 全停在這一筆途中落地，然後這一筆沒存好。
+  p.setUsage({ ...held[0]?.stored, stopped: true, served_from: "stopped" });
+  held[1]?.fail("寫不進去");
+  await tick();
+  check(
+    "沒存好的那筆回來後補讀剛好一次：全停畫出來了，沒存好那句話還在，角色反應回到存下的關",
+    counts.pending === 0 &&
+      readCount() === before + 1 &&
+      text().includes("用量設定沒有存好：寫不進去") &&
+      h.refreshDisabled() === true &&
+      h.publicBox.checked === true &&
+      h.reactionBox.checked === false,
+    { reads: readCount() - before, text: text(), controls: usageControls(h) },
+  );
+}
+
+for (const via of ["看板查詢", "事件重讀"]) {
+  // 存檔失敗之後，一次乾淨的重畫已經把沒存好那句換掉；存檔之前送出的讀取這時才
+  // 晚到，不再重讀，也不把那句畫回來。
+  const h = await usageReadBeforeSave();
+  const { p, held, counts, reads, readCount, text } = h;
+  h.reactionBox.checked = true;
+  await p.act("[data-usage-reaction]", { event: "change" });
+  held[0]?.fail("寫不進去");
+  await tick();
+  reads.hold = false;
+  const repainted =
+    via === "看板查詢"
+      ? await p.act("[data-usage-refresh]")
+      : (await p.emit("usage-status-changed"), true);
+  check(
+    `前提：沒存好之後${via}畫上了乾淨的一份，沒存好那句已經不在`,
+    counts.pending === 0 &&
+      repainted === true &&
+      !text().includes("沒有存好") &&
+      (via === "看板查詢" ? text().includes("已讀到公開看板") : text().includes("公開看板已開啟")),
+    { repainted, text: text() },
+  );
+  const before = readCount();
+  reads.held[0]?.ok();
+  await tick();
+  check(`前提：${via}之後，存檔之前送出的讀取真的晚到了`, reads.released === 1, reads.released);
+  check(
+    `${via}之後晚到的讀取不多讀，也不把沒存好那句畫回來`,
+    readCount() === before && !text().includes("沒有存好"),
+    { reads: readCount() - before, text: text() },
+  );
+}
+
 {
   const p = await open();
   p.setUsage({
@@ -3507,11 +4354,15 @@ console.log("㉛ Usage 開關、停止、錯誤與公開重置不把剩餘畫成
     local_scan_complete: false,
     local_sessions_enabled: true,
     local_files_capped: 3,
+    local_skipped_large: 2,
+    local_truncated_lines: 4,
   });
   await p.emit("usage-status-changed");
   const text = p.node("[data-usage-state]").textContent;
   check("網路錯誤說得出沒查到", text.includes("沒查到") && text.includes("連線逾時"), text);
   check("部分掃描會講出來", text.includes("部分掃描"), text);
+  check("檔案數、檔案大小與過長行分開計數", text.includes("達讀取上限未讀 3 個檔案") &&
+    text.includes("過大檔案 2 個") && text.includes("過長資料 4 行"), text);
   check("錯誤是紅的", p.node("[data-usage-state]").classList.contains("bad"));
 }
 
@@ -4010,6 +4861,7 @@ console.log("㊱ Usage 剩餘 token 讀後端欄位");
         name: "Codex",
         observed_tokens: 125,
         remaining_tokens: 1234,
+        quota_observed_at_unix_ms: 1_757_641_236_000,
         observed_at_unix_ms: 1_757_644_836_000,
         quota_used_percent: 12,
       },
@@ -4019,6 +4871,7 @@ console.log("㊱ Usage 剩餘 token 讀後端欄位");
   await p.emit("usage-status-changed");
   const counted = p.node("[data-usage-board]").textContent;
   check("remaining_tokens 1234 印在畫面上", counted.includes("剩餘 token：1234"), counted);
+  check("快照時間不借用最後一次用量時間", counted.includes("額度快照已用 12%（2025-09-12 01:40 UTC）"), counted);
   check("有剩餘時不再寫未知", !counted.includes("剩餘 token：未知"), counted);
   check(
     "有值那列的時間不是 unix 毫秒",

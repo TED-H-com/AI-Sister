@@ -212,6 +212,8 @@ struct Shell {
     /// CLI 官方登入與固定 probe 共用一個槽。取消只影響這條使用者發起的工作，
     /// 不會改 config，也不會碰 recorder 正在跑的 brain invocation。
     brain_cli_state: Arc<std::sync::atomic::AtomicU8>,
+    /// 被新題取代的舊工作也要等到行程樹與暫存目錄都收完。
+    cli_workers: Arc<CliWorkers>,
     /// 對話一次只保留最新題的 CLI invocation。新題會先取消舊題的完整 process
     /// tree；本機檢索不共用這個槽，所以 CLI 不可用時 S1 仍完整回答。
     answer_cli: Mutex<Option<sister_core::brain::Cancellation>>,
@@ -263,6 +265,108 @@ impl Shell {
     fn persist(&self) {
         let snapshot = *self.state.lock().expect("pet state");
         bounds::save(&self.state_path, &snapshot);
+    }
+}
+
+#[derive(Default)]
+struct CliWorkers {
+    state: Mutex<CliWorkerState>,
+    drained: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct CliWorkerState {
+    exiting: bool,
+    active: usize,
+}
+
+struct CliWorker(Arc<CliWorkers>);
+
+impl CliWorkers {
+    // 登記與取得取消槽共用退出的鎖，避免關閉後才有一筆工作領到新槽。
+    fn begin<T>(
+        self: &Arc<Self>,
+        claim: impl FnOnce() -> Result<T, String>,
+    ) -> Result<(CliWorker, T), String> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.exiting {
+            return Err("AI-Sister 正在結束，這個動作沒有執行".to_owned());
+        }
+        let claim = claim()?;
+        state.active += 1;
+        Ok((CliWorker(Arc::clone(self)), claim))
+    }
+
+    fn shutdown(&self, cancel: impl FnOnce(), timeout: std::time::Duration) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.exiting {
+            return state.active == 0;
+        }
+        state.exiting = true;
+        cancel();
+        let (state, _) = self
+            .drained
+            .wait_timeout_while(state, timeout, |state| state.active != 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active == 0
+    }
+}
+
+impl Drop for CliWorker {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active -= 1;
+        if state.active == 0 {
+            self.0.drained.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+mod cli_worker_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn exit_closes_admission_and_waits_for_cancelled_workers() {
+        let workers = Arc::new(CliWorkers::default());
+        let (first, ()) = workers.begin(|| Ok(())).unwrap();
+        let (second, ()) = workers.begin(|| Ok(())).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let closing = Arc::clone(&workers);
+        let exit = std::thread::spawn(move || {
+            closing.shutdown(|| send.send(()).unwrap(), Duration::from_secs(5))
+        });
+        receive.recv().unwrap();
+        assert!(
+            workers
+                .begin::<()>(|| panic!("退出時不該再領取取消槽"))
+                .is_err()
+        );
+        drop(second);
+        assert!(!exit.is_finished());
+        drop(first);
+        assert!(exit.join().unwrap());
+    }
+
+    #[test]
+    fn exit_reports_timeout_and_does_not_reopen_admission() {
+        let workers = Arc::new(CliWorkers::default());
+        let (worker, ()) = workers.begin(|| Ok(())).unwrap();
+        assert!(!workers.shutdown(|| {}, Duration::ZERO));
+        drop(worker);
+        assert!(workers.begin(|| Ok(())).is_err());
+        assert!(workers.shutdown(|| panic!("不重送取消"), Duration::ZERO));
     }
 }
 
@@ -340,12 +444,15 @@ mod answer_cli_claim_tests {
 
 #[tauri::command]
 fn answer_cli_cancel(shell: tauri::State<'_, Shell>) -> bool {
-    let active = shell
+    cancel_answer_cli(&shell)
+}
+
+fn cancel_answer_cli(shell: &Shell) -> bool {
+    let mut slot = shell
         .answer_cli
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    if let Some(active) = active {
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(active) = slot.take() {
         active.cancel();
         true
     } else {
@@ -366,11 +473,21 @@ fn recorder_handle(shell: &Shell) -> Result<recorder_supervisor::Handle, String>
 /// 知道 worker 已經完成；失敗則原封不動留下，真人修好原因後還能再試。
 fn quit_recorder(shell: &Shell) -> Result<(), String> {
     let handle = shell.recorder.lock().expect("recorder supervisor").clone();
-    let Some(handle) = handle else {
-        return Ok(());
-    };
-    handle.quit()?;
-    *shell.recorder.lock().expect("recorder supervisor") = None;
+    if let Some(handle) = handle {
+        handle.quit()?;
+        *shell.recorder.lock().expect("recorder supervisor") = None;
+    }
+    // 只有確定要退出才關閉新工作。版本偵測有自己的五秒上限，和登入、問答一起等。
+    if !shell.cli_workers.shutdown(
+        || {
+            cancel_answer_cli(shell);
+            brain_cli::cancel(&shell.brain_cli_state);
+            shell.cli_status.cancel();
+        },
+        std::time::Duration::from_secs(6),
+    ) {
+        tracing::warn!("等待 CLI 工作結束逾時，暫存目錄可能還沒清完");
+    }
     Ok(())
 }
 
@@ -1302,27 +1419,30 @@ fn dispatch_master_stop_menu(app: &tauri::AppHandle, menu_id: &str) {
     let Some(action) = master_stop_action_for_menu_id(menu_id) else {
         return;
     };
-    if matches!(action, MasterStopAction::Engage) {
-        let shell = app.state::<Shell>();
-        shell.cli_status.cancel();
-        usage_status::stop_intent(&shell.usage);
-        let _ = app.emit(
-            "usage-status-changed",
-            usage_status::read_view(&shell.usage, shell.data_dir.as_deref(), true),
-        );
-    }
-    let data_dir = app.state::<Shell>().data_dir.clone();
-    if master_stop_queue()
+    let shell = app.state::<Shell>();
+    // 先排進去：排在它前面的步驟只要會等，全停就跟著晚。
+    let queued = master_stop_queue()
         .send(MasterStopJob {
             app: app.clone(),
-            data_dir,
+            data_dir: shell.data_dir.clone(),
             action,
         })
-        .is_err()
-    {
+        .is_ok();
+    if matches!(action, MasterStopAction::Engage) {
+        shell.cli_status.cancel();
+        usage_status::discard_in_flight(&shell.usage);
+    }
+    if !queued {
         finish_master_stop_menu(
             app,
             Err("全停 worker 已經結束，這次按鍵沒有執行".to_string()),
+        );
+        return;
+    }
+    if matches!(action, MasterStopAction::Engage) {
+        let _ = app.emit(
+            "usage-status-changed",
+            usage_status::read_view(&shell.usage, shell.data_dir.as_deref(), true),
         );
     }
 }
@@ -4078,7 +4198,7 @@ fn ask(question: String, shell: tauri::State<'_, Shell>) -> Result<Answer, Strin
     }
     // 每個非空問題都接管「最新題」槽。即使這一題隨後被全停擋住，也不能讓
     // 上一題的 provider 繼續在背景跑完。
-    let answer_cli_claim = begin_answer_cli(&shell);
+    let (_worker, answer_cli_claim) = shell.cli_workers.begin(|| Ok(begin_answer_cli(&shell)))?;
     // 問答不只是讀：closure、follow-up 與 query log 都可能寫 DB。整份 admission
     // 活到 renderer 同步畫完，讓 stop-all 能先發佈 Stopping、再等這一題收乾淨；
     // 全停後來的新題連 retrieval 都不進。
@@ -6202,10 +6322,15 @@ async fn cli_status_read(
         return Err("查詢已停止".to_owned());
     }
     let runtime = Arc::clone(&shell.cli_status);
-    let claim = brain_cli::begin(&runtime.state)?;
-    tauri::async_runtime::spawn_blocking(move || runtime.read(claim, refresh))
-        .await
-        .map_err(|_| "問不到；請重新查詢".to_owned())?
+    let (worker, claim) = shell
+        .cli_workers
+        .begin(|| brain_cli::begin(&runtime.state))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _worker = worker;
+        runtime.read(claim, refresh)
+    })
+    .await
+    .map_err(|_| "問不到；請重新查詢".to_owned())?
 }
 
 #[tauri::command]
@@ -6232,27 +6357,42 @@ fn usage_status_read(shell: tauri::State<'_, Shell>) -> usage_status::UsageStatu
     )
 }
 
-#[tauri::command]
+/// 會等連線，所以不在主執行緒上跑：主執行緒一卡住，系統匣的全停也按不下去。
+#[tauri::command(async)]
 fn usage_public_status_set(
     enabled: sister_core::config::UsagePublicStatusEnabled,
     reaction_enabled: sister_core::config::UsageResetReactionEnabled,
     local_sessions_enabled: sister_core::config::UsageLocalSessionsEnabled,
     local_sessions_dir: String,
+    ticket: sister_usage::SaveTicket,
     app: tauri::AppHandle,
     shell: tauri::State<'_, Shell>,
 ) -> Result<usage_status::UsageStatusView, String> {
-    usage_status::stop_intent(&shell.usage);
-    let was_enabled = config_path().ok().and_then(|path| {
-        sister_core::config::Config::load(&path)
-            .ok()
-            .map(|config| config.shell.usage.public_status_enabled)
-    });
-    usage_status::set_from_page(
-        enabled,
-        reaction_enabled,
-        local_sessions_enabled,
-        local_sessions_dir,
-    )?;
+    let mut was_enabled = None;
+    let saved = usage_status::save_in_order(&shell.usage, ticket, || {
+        was_enabled = config_path().ok().and_then(|path| {
+            sister_core::config::Config::load(&path)
+                .ok()
+                .map(|config| config.shell.usage.public_status_enabled)
+        });
+        usage_status::set_from_page(
+            enabled,
+            reaction_enabled,
+            local_sessions_enabled,
+            local_sessions_dir,
+        )
+    })?;
+    if saved == usage_status::Saved::Superseded {
+        // 這一筆是舊值，沒有寫：回現在的樣子。
+        return Ok(usage_status::read_view(
+            &shell.usage,
+            shell.data_dir.as_deref(),
+            usage_is_stopped(&shell),
+        ));
+    }
+    // 等連線結束才回答。少了這一步，被作廢的那一趟會在「已關閉」回給使用者之後才
+    // 連出去。
+    usage_status::wait_for_transport(&shell.usage);
     let stopped = usage_is_stopped(&shell);
     if enabled.get() && !stopped {
         let generation = shell.usage.generation.load(Ordering::Acquire);
@@ -6276,7 +6416,8 @@ fn usage_public_status_set(
     Ok(view)
 }
 
-#[tauri::command]
+/// 會等連線，所以不在主執行緒上跑。
+#[tauri::command(async)]
 fn usage_public_status_refresh(
     app: tauri::AppHandle,
     shell: tauri::State<'_, Shell>,
@@ -6324,9 +6465,13 @@ fn settings_read() -> Result<Settings, String> {
 async fn brain_cli_read(shell: tauri::State<'_, Shell>) -> Result<brain_cli::BrainCliView, String> {
     let path = config_path()?;
     let state = Arc::clone(&shell.brain_cli_state);
-    tauri::async_runtime::spawn_blocking(move || brain_cli::read_view(&path, &state))
-        .await
-        .map_err(|error| format!("讀取 CLI 狀態：{error}"))?
+    let (worker, ()) = shell.cli_workers.begin(|| Ok(()))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _worker = worker;
+        brain_cli::read_view(&path, &state)
+    })
+    .await
+    .map_err(|error| format!("讀取 CLI 狀態：{error}"))?
 }
 
 #[tauri::command(async)]
@@ -6341,8 +6486,9 @@ async fn brain_cli_connect(
     let state = Arc::clone(&shell.brain_cli_state);
     // 在 blocking worker 排入佇列之前就占住槽；取消不會落在 worker 尚未
     // 啟動的空窗，下一筆登入也不能同時穿過去。
-    let claim = brain_cli::begin(&state)?;
+    let (worker, claim) = shell.cli_workers.begin(|| brain_cli::begin(&state))?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _worker = worker;
         brain_cli::connect(provider, &path, &sister, claim)
     })
     .await
@@ -6355,10 +6501,13 @@ async fn brain_cli_test(
 ) -> Result<brain_cli::BrainCliOutcome, String> {
     let path = config_path()?;
     let state = Arc::clone(&shell.brain_cli_state);
-    let claim = brain_cli::begin(&state)?;
-    tauri::async_runtime::spawn_blocking(move || brain_cli::test_selected(&path, claim))
-        .await
-        .map_err(|error| format!("CLI 測試工作中止：{error}"))?
+    let (worker, claim) = shell.cli_workers.begin(|| brain_cli::begin(&state))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _worker = worker;
+        brain_cli::test_selected(&path, claim)
+    })
+    .await
+    .map_err(|error| format!("CLI 測試工作中止：{error}"))?
 }
 
 #[tauri::command]
@@ -7977,6 +8126,9 @@ fn primary_logging_plugin<R: tauri::Runtime>(
     tauri::plugin::Builder::new("primary-logging")
         .setup(move |_app, _api| {
             initialize_logging(data_dir.as_ref());
+            sister_core::provider_cli::set_workspace_cleanup_log(|message| {
+                tracing::error!("{message}");
+            });
             tracing::info!("AI-Sister {} 起來了", env!("CARGO_PKG_VERSION"));
             Ok(())
         })
@@ -8083,6 +8235,7 @@ fn main() {
             usage: usage_status::Runtime::new(),
             cli_status: Arc::new(brain_cli::LoginStatus::default()),
             brain_cli_state: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            cli_workers: Arc::default(),
             answer_cli: Mutex::new(None),
             diagnostics: Mutex::new(sister_core::diagnose::Notebook::new()),
             hit_solid: Mutex::new(Vec::new()),

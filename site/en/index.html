@@ -9,10 +9,11 @@
     />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+      content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
     />
     <meta name="theme-color" content="#f4eadb" />
     <title>AI-Sister: remembers what you were doing yesterday</title>
+    <link rel="icon" type="image/webp" href="../assets/personas/chatgpt.webp" />
     <link rel="canonical" href="https://ted-h-com.github.io/AI-Sister/en/" />
     <link rel="alternate" hreflang="zh-Hant" href="https://ted-h-com.github.io/AI-Sister/" />
     <link rel="alternate" hreflang="en" href="https://ted-h-com.github.io/AI-Sister/en/" />
@@ -191,7 +192,7 @@
         </div>
         <div class="fd-story" id="fd-sec-cli">
           <h3>Last CLI you finished</h3>
-          <p>Four CLIs can be connected. Each question goes to the one you finished setting up last.</p>
+          <p>Four CLIs can be connected. Each question goes to the one you finished setting up last. If that CLI moved, find the card marked 原連線失效 under Settings → 大腦 and choose 重新連接 once the new location is detected. A successful login and test save the new path; cancelling or failing either step keeps your settings.</p>
           <figure class="fd" data-fd="{&quot;columns&quot;:[[0],[1]],&quot;core&quot;:1,&quot;lanes&quot;:[&quot;Claude Code&quot;,&quot;Codex CLI&quot;,&quot;Gemini CLI&quot;,&quot;Grok CLI&quot;],&quot;selectedLane&quot;:0}">
             <ol class="fd-legend">
             <li class="fd-node" data-step="0" data-tone="neutral" data-icon="chat"><span class="fd-head"><span class="fd-chip"></span><span class="fd-step" aria-hidden="true">01</span></span><p class="fd-title">Type a question</p><p class="fd-note">It reads the saved CLI again, and nothing in the program chooses a vendor.</p><span class="fd-link" aria-hidden="true"></span></li>
@@ -200,6 +201,24 @@
             <ul class="fd-ticks"><li>four CLIs can connect</li><li>only the last one set up runs</li><li>the others stay idle</li></ul>
             <figcaption>There is no default vendor. The highlight shows a finished setup, not a preference.</figcaption>
           </figure>
+        </div>
+        <div class="fd-story" id="fd-sec-usage">
+          <h3>How much usage did the reader find?</h3>
+          <p>Enter an absolute directory under Settings → 用量與公開重置看板（選配）, then turn on local reading. It starts off.</p>
+          <figure class="fd" data-fd="{&quot;columns&quot;:[[0],[1],[2]],&quot;core&quot;:1}">
+            <ol class="fd-legend">
+            <li class="fd-node" data-step="0" data-tone="neutral" data-icon="ledger"><span class="fd-head"><span class="fd-chip"></span><span class="fd-step" aria-hidden="true">01</span></span><p class="fd-title">Choose a folder</p><p class="fd-note">Read Codex and Claude JSONL files. Skip credentials.</p><span class="fd-link" aria-hidden="true"></span></li>
+            <li class="fd-node" data-step="1" data-tone="accent" data-icon="check"><span class="fd-head"><span class="fd-chip"></span><span class="fd-step" aria-hidden="true">02</span></span><p class="fd-title">Keep valid records</p><p class="fd-note">Damaged or oversized lines mark the scan as partial.</p><span class="fd-link" aria-hidden="true"></span></li>
+            <li class="fd-node" data-step="2" data-tone="info" data-icon="clock"><span class="fd-head"><span class="fd-chip"></span><span class="fd-step" aria-hidden="true">03</span></span><p class="fd-title">Check both dates</p><p class="fd-note">Usage and quota have distinct times. Missing balances stay unknown.</p></li>
+            </ol>
+            <ul class="fd-ticks"><li>Up to 64 files</li><li>8 MiB per scan</li><li>256 KiB per line</li></ul>
+            <figcaption>The reader opens only the absolute directory you enter, up to four levels down, and does not search your home directory. A file over 2 MiB is skipped whole, and the scan is marked partial.</figcaption>
+          </figure>
+          <details>
+            <summary>See a usage example and the consent command</summary>
+            <p>If one line reports 17 tokens and the next is damaged, Settings shows 17 and marks the scan as partial. The separate public reset board cannot tell you your account balance.</p>
+            <p>Run <code>sister consent</code> to list the status of the four consent sheets. It changes nothing. A sheet signed under older terms is marked as not in effect, with the command to sign it again. After the terms shared by the first three sheets change, running only <code>sister consent --grant local-recording</code> returns the other three to unsigned.</p>
+          </details>
         </div>
         <div class="fd-story" id="fd-sec-speak">
           <h3>Before she speaks</h3>

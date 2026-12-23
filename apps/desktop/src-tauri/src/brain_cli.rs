@@ -8,7 +8,7 @@ use sister_core::provider_cli::{
     BrainProvider, READY_PROMPT, bridge_args, output_has_ready_token, parse_bridge_args,
 };
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -21,11 +21,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 const JOB_IDLE: u8 = 0;
 const JOB_ACTIVE: u8 = 1;
 const JOB_CANCELLING: u8 = 2;
+const JOB_FINISHING: u8 = 3;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BrainCliView {
     providers: Vec<ProviderView>,
     selected: Option<&'static str>,
+    selected_missing: bool,
     custom_configured: bool,
     busy: bool,
 }
@@ -37,6 +39,14 @@ struct ProviderView {
     installed: bool,
     version: Option<String>,
     selected: bool,
+    // 登入只能用這次偵測到的位置。已選用的版本則要跟「測試」用同一支。
+    can_connect: bool,
+    alternative: Option<AlternativeCli>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AlternativeCli {
+    version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,6 +73,19 @@ impl BusyClaim {
             .map_err(|_| "另一個 CLI 登入或測試正在進行".to_owned())?;
         Ok(Self(Arc::clone(slot)))
     }
+    // Once this wins, a late cancel cannot promise that the saved selection
+    // will remain unchanged. Keep the slot until the config transaction ends.
+    fn finish_probe(&self) -> Result<(), String> {
+        self.0
+            .compare_exchange(
+                JOB_ACTIVE,
+                JOB_FINISHING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(|_| ())
+            .map_err(|_| "測試已取消；原本的大腦沒有改".to_owned())
+    }
 }
 
 impl Drop for BusyClaim {
@@ -73,6 +96,40 @@ impl Drop for BusyClaim {
 
 pub(crate) fn begin(state: &Arc<AtomicU8>) -> Result<BusyClaim, String> {
     BusyClaim::take(state)
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::{CString, c_char, c_int};
+        use std::os::unix::ffi::OsStrExt;
+
+        const X_OK: c_int = 1;
+        unsafe extern "C" {
+            fn access(path: *const c_char, mode: c_int) -> c_int;
+        }
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // 由系統依實際身分與群組判斷。呼叫期間 path 持有完整的 NUL 結尾字串。
+        unsafe { access(path.as_ptr(), X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    true
+}
+
+fn selected_missing(config: &sister_core::config::Config) -> bool {
+    config.brain.cli().is_some_and(|(command, args)| {
+        parse_bridge_args(args).is_some_and(|(_, provider)| {
+            !is_executable(Path::new(command)) || !is_executable(&provider)
+        })
+    })
 }
 
 pub fn read_view(config_path: &Path, state: &Arc<AtomicU8>) -> Result<BrainCliView, String> {
@@ -88,7 +145,13 @@ pub fn read_view(config_path: &Path, state: &Arc<AtomicU8>) -> Result<BrainCliVi
 
     let handles: Vec<_> = BrainProvider::ALL
         .into_iter()
-        .map(|provider| std::thread::spawn(move || provider_view(provider, selected)))
+        .map(|provider| {
+            let saved = bridge
+                .as_ref()
+                .filter(|(id, _)| *id == provider)
+                .map(|(_, path)| path.clone());
+            std::thread::spawn(move || provider_view(provider, saved.as_deref()))
+        })
         .collect();
     let mut providers = Vec::with_capacity(BrainProvider::ALL.len());
     for (provider, handle) in BrainProvider::ALL.into_iter().zip(handles) {
@@ -98,27 +161,38 @@ pub fn read_view(config_path: &Path, state: &Arc<AtomicU8>) -> Result<BrainCliVi
             installed: false,
             version: None,
             selected: selected == Some(provider),
+            can_connect: false,
+            alternative: None,
         }));
     }
     Ok(BrainCliView {
         providers,
         selected: selected.map(BrainProvider::id),
+        selected_missing: selected_missing(&config),
         custom_configured,
         busy: state.load(Ordering::Acquire) != JOB_IDLE,
     })
 }
 
-fn provider_view(provider: BrainProvider, selected: Option<BrainProvider>) -> ProviderView {
-    let executable = detect(provider);
-    let version = executable
-        .as_ref()
-        .and_then(|path| version_of(provider, path));
+fn provider_view(provider: BrainProvider, saved: Option<&Path>) -> ProviderView {
+    let detected = detect(provider);
+    let current = saved
+        .or(detected.as_deref())
+        .filter(|path| path.is_absolute() && is_executable(path));
+    let version = current.and_then(|path| version_of(provider, path));
+    let alternative = saved.zip(detected.as_deref()).and_then(|(saved, found)| {
+        (normalized_path_key(saved) != normalized_path_key(found)).then(|| AlternativeCli {
+            version: version_of(provider, found),
+        })
+    });
     ProviderView {
         id: provider.id(),
         label: provider.label(),
-        installed: executable.is_some(),
+        installed: current.is_some(),
         version,
-        selected: selected == Some(provider),
+        selected: saved.is_some(),
+        can_connect: detected.is_some(),
+        alternative,
     }
 }
 
@@ -142,6 +216,7 @@ pub fn connect(
     )?;
     finish_step(provider, "登入", &login)?;
     probe(provider, sister_executable, &executable, &state)?;
+    claim.finish_probe()?;
 
     sister_core::config::Config::update(config_path, |config| {
         config.set_brain_cli_from_page(
@@ -173,6 +248,7 @@ pub fn test_selected(config_path: &Path, claim: BusyClaim) -> Result<BrainCliOut
     let (provider, provider_executable) = parse_bridge_args(args)
         .ok_or_else(|| "目前的大腦不是這一版接好的 CLI；請重新選一個".to_owned())?;
     probe(provider, Path::new(command), &provider_executable, &state)?;
+    claim.finish_probe()?;
     drop(claim);
     Ok(BrainCliOutcome {
         provider: provider.id(),
@@ -187,13 +263,13 @@ fn probe(
     provider_executable: &Path,
     state: &Arc<AtomicU8>,
 ) -> Result<(), String> {
-    if !sister_executable.is_file() {
+    if !is_executable(sister_executable) {
         return Err(format!(
             "找不到 sister CLI：{}",
             sister_executable.display()
         ));
     }
-    if !provider_executable.is_file() {
+    if !is_executable(provider_executable) {
         return Err(format!(
             "找不到 {}：{}",
             provider.label(),
@@ -331,12 +407,12 @@ fn detect_in(
     directories.extend(extra_directories);
     let mut seen = HashSet::new();
     for directory in directories {
-        if !seen.insert(normalized_path_key(&directory)) {
+        if !directory.is_absolute() || !seen.insert(normalized_path_key(&directory)) {
             continue;
         }
         for name in candidate_names(provider) {
             let candidate = directory.join(name);
-            if candidate.is_file() {
+            if is_executable(&candidate) {
                 return std::fs::canonicalize(&candidate).ok().or(Some(candidate));
             }
         }
@@ -417,6 +493,8 @@ fn run_managed<S: AsRef<std::ffi::OsStr>>(
             .stderr(Stdio::piped());
     }
     sister_core::brain::configure_managed_process(&mut command, visible_console);
+    let _bridge_root = sister_core::provider_cli::PrivateWorkspace::supervise_bridge(&mut command)
+        .map_err(|error| format!("建立 CLI 工作目錄：{error}"))?;
     let mut child = command
         .spawn()
         .map_err(|error| format!("啟動 {}：{error}", executable.display()))?;
@@ -444,21 +522,7 @@ fn run_managed<S: AsRef<std::ffi::OsStr>>(
         drop(stdin);
     }
 
-    let stdout_thread = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
-            bytes
-        })
-    });
-    let stderr_thread = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
-            bytes
-        })
-    });
-
+    let pipes = sister_core::brain::CliOutput::start(child.stdout.take(), child.stderr.take());
     let started = Instant::now();
     let mut cancelled = false;
     let mut timed_out = false;
@@ -469,6 +533,7 @@ fn run_managed<S: AsRef<std::ffi::OsStr>>(
             Err(error) => {
                 process_tree.terminate(&mut child);
                 let _ = child.wait();
+                let _ = pipes.finish();
                 return Err(format!("等待 {}：{error}", executable.display()));
             }
         }
@@ -487,14 +552,7 @@ fn run_managed<S: AsRef<std::ffi::OsStr>>(
     // 正常 direct child 結束時仍可能留 descendants 握著 pipe。關 Job／殺 process
     // group 後再 join，reader 才一定收得回來。
     process_tree.terminate(&mut child);
-    let stdout = stdout_thread
-        .and_then(|thread| thread.join().ok())
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default();
-    let stderr = stderr_thread
-        .and_then(|thread| thread.join().ok())
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default();
+    let (stdout, stderr) = pipes.finish()?;
     Ok(RunOutput {
         stdout,
         stderr,
@@ -510,6 +568,163 @@ mod tests {
     use std::ffi::OsString;
 
     #[test]
+    fn saved_bridge_requires_both_original_executables() {
+        let exe = std::env::current_exe().unwrap();
+        let missing = exe.join("missing");
+        let mut config = sister_core::config::Config::default();
+        assert!(!selected_missing(&config));
+        for (command, provider, gone) in [
+            (&exe, &exe, false),
+            (&exe, &missing, true),
+            (&missing, &exe, true),
+        ] {
+            config.set_brain_cli_from_page(
+                command.to_string_lossy().into_owned(),
+                bridge_args(BrainProvider::Codex, provider),
+            );
+            assert_eq!(selected_missing(&config), gone);
+        }
+        config.set_brain_cli_from_page("custom".into(), vec![]);
+        assert!(!selected_missing(&config));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_version_follows_the_saved_executable_even_off_path() {
+        use std::os::unix::fs::PermissionsExt;
+        // 只改子行程的 PATH，其他並行測試仍用原本的環境。
+        const CHILD: &str = "SISTER_TEST_SAVED_CLI";
+        let Some(root) = std::env::var_os(CHILD) else {
+            let root = sister_core::provider_cli::PrivateWorkspace::create().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env(CHILD, root.path())
+                .env("PATH", root.path())
+                .env_remove("APPDATA")
+                .env_remove("USERPROFILE")
+                .env_remove("LOCALAPPDATA")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        };
+        let root = PathBuf::from(root);
+        let script = |name: &str, body: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let saved = script("saved", r#"[ "$1" = --version ] && echo codex-A"#);
+        let other = script("codex", r#"[ "$1" = --version ] && echo codex-B"#);
+        let bridge = script(
+            "sister",
+            r#"read -r prompt
+[ "$("$3" --version)" = codex-A ] && echo AI_SISTER_READY_7219"#,
+        );
+        let config_path = root.join("config.toml");
+        let mut config = sister_core::config::Config::default();
+        config.set_brain_cli_from_page(
+            bridge.to_string_lossy().into_owned(),
+            bridge_args(BrainProvider::Codex, &saved),
+        );
+        config.save(&config_path).unwrap();
+        let state = Arc::new(AtomicU8::new(JOB_IDLE));
+        let selected = || {
+            let result = test_selected(&config_path, begin(&state).unwrap()).unwrap();
+            assert!(!result.brain.selected_missing);
+            result
+                .brain
+                .providers
+                .into_iter()
+                .find(|p| p.selected)
+                .unwrap()
+        };
+        let with_other = selected();
+        std::fs::remove_file(other).unwrap();
+        let off_path = selected();
+        assert_eq!(with_other.version.as_deref(), Some("codex-A"));
+        assert_eq!(
+            serde_json::to_value(&with_other).unwrap()["alternative"]["version"],
+            "codex-B"
+        );
+        let off_path = serde_json::to_value(off_path).unwrap();
+        assert_eq!(off_path["version"], "codex-A");
+        assert_eq!(off_path["installed"], true);
+        assert_eq!(off_path["can_connect"], false);
+        assert!(off_path["alternative"].is_null());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_path_or_non_executable_cannot_shadow_the_installed_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        let relative = PathBuf::from(format!("cli-relative-{}", std::process::id()));
+        std::fs::create_dir(&relative).unwrap();
+        let file = relative.join("codex");
+        std::fs::write(&file, b"fixture").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let absolute = relative.canonicalize().unwrap();
+        let blocked = detect_in(BrainProvider::Codex, None, vec![absolute.clone()]);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let unsafe_path = detect_in(BrainProvider::Codex, None, vec![relative.clone()]);
+        let found = detect_in(BrainProvider::Codex, None, vec![absolute.clone()]);
+        std::fs::remove_dir_all(relative).unwrap();
+        assert!(blocked.is_none());
+        assert!(unsafe_path.is_none());
+        assert_eq!(found, Some(absolute.join("codex")));
+    }
+
+    #[test]
+    fn empty_candidate_does_not_shadow_a_working_cli() {
+        let root = sister_core::provider_cli::PrivateWorkspace::create().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let name = &candidate_names(BrainProvider::Codex)[0];
+        let empty = first.join(name);
+        let working = second.join(name);
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &working).unwrap();
+        std::fs::set_permissions(&empty, working.metadata().unwrap().permissions()).unwrap();
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        assert_eq!(
+            detect_in(BrainProvider::Codex, Some(&path), vec![]),
+            Some(working.canonicalize().unwrap())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_cannot_borrow_execute_permission_from_group_or_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = sister_core::provider_cli::PrivateWorkspace::create().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        for (directory, mode) in [(&first, 0o611), (&second, 0o700)] {
+            let file = directory.join("codex");
+            std::fs::write(&file, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        // root 仍可能執行第一支，依目前身分實際能啟動的結果判斷。
+        let expected = if Command::new(first.join("codex")).status().is_ok() {
+            &first
+        } else {
+            &second
+        };
+        assert_eq!(
+            detect_in(BrainProvider::Codex, Some(&path), vec![]),
+            Some(expected.join("codex").canonicalize().unwrap())
+        );
+    }
+
+    #[test]
     fn detection_uses_exact_provider_filename_and_path_order() {
         let root = std::env::temp_dir().join(format!(
             "sister-desktop-brain-cli-detect-{}",
@@ -521,6 +736,12 @@ mod tests {
         std::fs::create_dir_all(&second).unwrap();
         let name = candidate_names(BrainProvider::Claude)[0].clone();
         std::fs::write(second.join(&name), b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(second.join(&name), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
         std::fs::write(second.join(format!("not-{name}")), b"fixture").unwrap();
         let path = std::env::join_paths([&first, &second]).unwrap();
         let found = detect_in(BrainProvider::Claude, Some(&path), vec![]).unwrap();
@@ -537,6 +758,12 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let name = candidate_names(BrainProvider::Grok)[0].clone();
         std::fs::write(root.join(&name), b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.join(&name), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
         let empty = OsString::new();
         assert!(detect_in(BrainProvider::Grok, Some(&empty), vec![root.clone()]).is_some());
         let _ = std::fs::remove_dir_all(root);
@@ -548,6 +775,22 @@ mod tests {
         let clean = clean_version(&dirty);
         assert!(!clean.contains('\r'));
         assert!(clean.chars().count() <= 96);
+    }
+
+    #[test]
+    fn a_successful_probe_and_an_accepted_cancel_cannot_both_win() {
+        let slot = Arc::new(AtomicU8::new(JOB_IDLE));
+        let first = begin(&slot).unwrap();
+        assert!(cancel(&slot));
+        assert!(first.finish_probe().is_err());
+        drop(first);
+
+        let second = begin(&slot).unwrap();
+        second.finish_probe().unwrap();
+        assert!(!cancel(&slot));
+        assert!(begin(&slot).is_err());
+        drop(second);
+        assert!(begin(&slot).is_ok());
     }
 
     #[test]

@@ -47,6 +47,7 @@ pub struct LocalProductView {
     pub observed_tokens: Option<u64>,
     pub remaining_tokens: Option<u64>,
     pub observed_at_unix_ms: Option<i64>,
+    pub quota_observed_at_unix_ms: Option<i64>,
     pub quota_used_percent: Option<f64>,
     pub quota_window_minutes: Option<i64>,
     pub quota_resets_at_unix: Option<i64>,
@@ -67,6 +68,8 @@ pub struct UsageStatusView {
     pub local_error: Option<String>,
     pub local_files_read: u32,
     pub local_files_found: u32,
+    pub local_skipped_large: u32,
+    pub local_truncated_lines: u32,
     pub local_files_capped: u32,
     pub local_skipped_auth: u32,
     pub local_skipped_deep: u32,
@@ -123,6 +126,8 @@ pub fn unreadable(generation: u64, stopped: bool, error: &str) -> UsageStatusVie
         local_error: None,
         local_files_read: 0,
         local_files_found: 0,
+        local_skipped_large: 0,
+        local_truncated_lines: 0,
         local_files_capped: 0,
         local_skipped_auth: 0,
         local_skipped_deep: 0,
@@ -161,31 +166,29 @@ pub fn project(
     let local_products = local
         .products
         .iter()
-        .map(|row| LocalProductView {
-            id: row.product.as_str(),
-            name: row.product.display_name(),
-            observed_tokens: match row.observed_tokens {
+        .map(|row| {
+            let quota = match &row.quota {
+                Measured::Observed(snapshot) => Some(snapshot),
                 Measured::Unknown => None,
-                Measured::Observed(amount) => Some(amount.get()),
-            },
-            remaining_tokens: match row.remaining_tokens {
-                Measured::Unknown => None,
-                Measured::Observed(amount) => Some(amount.get()),
-            },
-            observed_at_unix_ms: row.observed_at_unix_ms,
-            quota_used_percent: match &row.quota {
-                Measured::Observed(snapshot) => Some(snapshot.used_percent),
-                Measured::Unknown => None,
-            },
-            quota_window_minutes: match &row.quota {
-                Measured::Observed(snapshot) => snapshot.window_minutes,
-                Measured::Unknown => None,
-            },
-            quota_resets_at_unix: match &row.quota {
-                Measured::Observed(snapshot) => snapshot.resets_at_unix,
-                Measured::Unknown => None,
-            },
-            provenance: row.provenance,
+            };
+            LocalProductView {
+                id: row.product.as_str(),
+                name: row.product.display_name(),
+                observed_tokens: match row.observed_tokens {
+                    Measured::Unknown => None,
+                    Measured::Observed(amount) => Some(amount.get()),
+                },
+                remaining_tokens: match row.remaining_tokens {
+                    Measured::Unknown => None,
+                    Measured::Observed(amount) => Some(amount.get()),
+                },
+                observed_at_unix_ms: row.observed_at_unix_ms,
+                quota_used_percent: quota.map(|q| q.used_percent),
+                quota_observed_at_unix_ms: quota.and_then(|q| q.observed_at_unix_ms),
+                quota_window_minutes: quota.and_then(|q| q.window_minutes),
+                quota_resets_at_unix: quota.and_then(|q| q.resets_at_unix),
+                provenance: row.provenance,
+            }
         })
         .collect();
     let products = board
@@ -248,6 +251,8 @@ pub fn project(
         local_files_read: local.files_read,
         local_files_found: local.files_found,
         local_files_capped: local.files_capped,
+        local_skipped_large: local.files_skipped_large,
+        local_truncated_lines: local.truncated_lines,
         local_skipped_auth: local.skipped_auth_files,
         local_skipped_deep: local.files_skipped_deep,
         local_skipped_symlink: local.files_skipped_symlink,
@@ -416,6 +421,46 @@ mod tests {
         assert_eq!(
             view.local_sessions_dir.as_deref(),
             Some("/var/sister-sessions")
+        );
+    }
+
+    #[test]
+    fn partial_scan_and_quota_times_survive_projection() {
+        let mut local = local_report(Measured::Unknown);
+        local.files_skipped_large = 2;
+        local.truncated_lines = 4;
+        local.files_capped = 3;
+        local.scan_complete = false;
+        local.products[0].quota = Measured::Observed(crate::QuotaSnapshot {
+            used_percent: 12.0,
+            observed_at_unix_ms: Some(1_757_641_236_000),
+            resets_at_unix: None,
+            window_minutes: None,
+            plan_type: None,
+            source: "fixture",
+        });
+        let view = project_case(
+            ServedFrom::Disabled,
+            None,
+            None,
+            false,
+            local,
+            &DedupStore::empty(),
+        );
+        assert!(!view.local_scan_complete);
+        assert_eq!(
+            (
+                view.local_skipped_large,
+                view.local_truncated_lines,
+                view.local_files_capped
+            ),
+            (2, 4, 3)
+        );
+        let product = &view.local_products[0];
+        assert_eq!(product.quota_observed_at_unix_ms, Some(1_757_641_236_000));
+        assert_ne!(
+            product.quota_observed_at_unix_ms,
+            product.observed_at_unix_ms
         );
     }
 

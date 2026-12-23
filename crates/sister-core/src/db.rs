@@ -14,7 +14,7 @@
 //! **那句話對中文是假的**——unicode61 不是逐字切 CJK 的，它把「客服專線」
 //! 整串當成**一個** token，所以 `MATCH "客服"` 是 0 筆。兩個字的中文詞
 //! ——也就是中文裡最常見的詞長——因此沒有任何索引可用，只剩
-//! [`Db::search_like`] 的掃描：45 天語料 224 ms，而且為了不讓成本跟著使用
+//! `Db::search_like` 的掃描：45 天語料 224 ms，而且為了不讓成本跟著使用
 //! 時間長大，只好夾在 `LIKE_SCAN_DAYS` 天內。加上 bigram 之後是 0.1 ms、
 //! 沒有時間界線，代價是資料庫大 29%。
 //!
@@ -1865,12 +1865,12 @@ impl Db {
     ///
     /// 也和 `ever_recorded` 一樣**答不出**「現在還剩不剩」（那是
     /// [`DbStats::nothing_recorded_left`]）、答不出「他刪過東西」（沒有任何位
-    /// 元答得出來，見 [`migration_005`]）。它只答一題：這顆資料庫裡有沒有落過
+    /// 元答得出來，見 `migration_005`）。它只答一題：這顆資料庫裡有沒有落過
     /// 地的內容。
     ///
     /// 沒有這個 key 的，是**這一版之後**才真的一列都沒存過的機器。alpha.33
     /// 以前就已經空著升上來的那一顆有 key、值是 `assumed-at-upgrade`——它是一
-    /// 張標籤不是一個答案，理由見 [`migration_005`]。這裡不分那兩種值：**這支
+    /// 張標籤不是一個答案，理由見 `migration_005`。這裡不分那兩種值：**這支
     /// 函式回的是「要不要對他說東西被拿走了」**，而升級那天的機器要照 alpha.32
     /// 說過的話繼續說。
     pub fn ever_stored(&self) -> Result<bool> {
@@ -2606,7 +2606,7 @@ impl Db {
     ///
     /// 這一支以前只讀 `sessions` 那張表，於是它答的是「活下來的那幾場」。
     /// 兩組數字從此一起回去：計數器（撐得過刪列）和列（帶得出時間）。
-    /// 理由整段寫在 [`migration_006`]。
+    /// 理由整段寫在 `migration_006`。
     ///
     /// # 為什麼那個位元收在這裡
     ///
@@ -3209,7 +3209,7 @@ impl Db {
     /// **刻意不設時間下限。** 上一次錄是三天前的話，答案就是三天前那幾件事，
     /// 而每一列都掛著時間戳——他看得出來那不是「剛剛」。反過來若砍在「一小時
     /// 內」，同一台機器會回一片空白，而空白讀起來是「她什麼都沒記到」。這和
-    /// [`Self::search_like`] 把界線壓在資料庫最新一列、而不是 `now()` 上，是
+    /// `Self::search_like` 把界線壓在資料庫最新一列、而不是 `now()` 上，是
     /// 同一個決定。
     ///
     /// 連著重複的字要收起來：畫面不動的時候同一句話會被寫進好幾列，照抄的話
@@ -3515,7 +3515,7 @@ impl Db {
 
     /// 記下一次提問。回傳那一列的 id——點擊要靠它掛回來。
     ///
-    /// 查不到的那些**照記**。理由見 [`MIGRATION_004`]：找得回來的那些只證明她
+    /// 查不到的那些**照記**。理由見 `MIGRATION_004`：找得回來的那些只證明她
     /// 現在能做什麼，找不回來的那些才是下一版要修的東西。
     pub fn log_query(&self, entry: &QueryLogEntry<'_>) -> Result<i64> {
         self.conn.execute(
@@ -3659,7 +3659,7 @@ impl Db {
     /// 禮拜後才回頭補標的舊題會排到最前面，把真正落在那七天裡的實例擠掉。
     /// 印出來的第一欄也是 `q.ts`——照 A 排序卻把 B 印在前面，讀起來會像沒排過。
     ///
-    /// 和 [`Db::query_log`] 共用同一句 `SELECT`（[`query_log_sql`]），所以清單
+    /// 和 [`Db::query_log`] 共用同一句 `SELECT`（`query_log_sql`），所以清單
     /// 上的每一列就是題庫裡的那一列，不是另外拼出來的一個相似的東西。
     pub fn marked_queries(&self, limit: usize) -> Result<Vec<QueryRow>> {
         let mut stmt = self.conn.prepare(&query_log_sql(
@@ -3820,7 +3820,7 @@ impl Db {
     /// `None` = 三個索引裡有一個蓋得住這一題，而索引沒有時間界線：看完了整顆
     /// 資料庫，「沒有」就是真的沒有。
     ///
-    /// `Some(days)` = 這一題只剩 [`Self::search_like`] 的掃描可走（產不出相鄰
+    /// `Some(days)` = 這一題只剩 `Self::search_like` 的掃描可走（產不出相鄰
     /// 雙字的查詢——最常見的是**一個字**的中文），而掃描為了不讓成本跟著使用
     /// 時間長大，夾在最新一列往回 `days` 天內。
     ///
@@ -4824,7 +4824,7 @@ impl Db {
     /// `COUNT`／`SUM` 會讓最常見的 no-L2 問法隨資料量變慢；stats 的歷史相容讀法
     /// 還會把個別 SQL 錯誤壓成 0，正好把「沒量到」冒充成「目前是空的」。
     ///
-    /// 名單沿用 migration 的 [`CONTENT_TABLES`]；那份名單的範圍由 schema 測試與
+    /// 名單沿用 migration 的 `CONTENT_TABLES`；那份名單的範圍由 schema 測試與
     /// [`DbStats::nothing_recorded_left`] 對齊。每張表只做 `EXISTS`，遇到第一列就停；
     /// 任一實際執行的 probe 讀壞就直接回錯，不替使用者猜成 Empty。
     pub fn has_retained_recorded_content(&self) -> Result<bool> {
@@ -8423,7 +8423,7 @@ pub enum ReviewerNotes {
 pub const NOTHING_TO_REVIEW_HEAD: &str = "這段期間沒有還沒審過的 L2 假設";
 
 /// 卡片那一段查不到時，說明句的開頭。舊版誤裝進 `reviewer_run.detail`，
-/// [`migrate_016`] 靠這個白名單把它們搬到 `notes`。拒絕全部以
+/// `migrate_016` 靠這個白名單把它們搬到 `notes`。拒絕全部以
 /// 「拒絕 allowed_next_step：」開頭，對不上。
 pub const MISSING_SEGMENT_NOTE_HEAD: &str = "這張卡片指的那一段";
 
@@ -8573,7 +8573,7 @@ pub struct QueryRow {
     /// 這一題有幾個出處被點開過。0 = 她給了答案，但沒有一筆值得點。
     pub clicks: i64,
     /// 他自己按下「這一題我本來已經忘了」的**那一刻**；沒按過就是 `None`
-    /// （見 [`MIGRATION_007`]）。
+    /// （見 `MIGRATION_007`）。
     ///
     /// **和 `clicks` 是兩件事，不准互相代表。** 點開出處說的是「我去看了證
     /// 據」，這一格說的是「我本來不知道」——前者在她答錯的時候最常發生。
@@ -8642,7 +8642,7 @@ pub struct MarkOutcome {
     pub changed: bool,
 }
 
-/// 「零當機」那一格的兩組數字（見 [`Db::crash_audit`]、[`migration_006`]）。
+/// 「零當機」那一格的兩組數字（見 [`Db::crash_audit`]、`migration_006`）。
 ///
 /// 兩組，因為它們各自答得出對方答不出的一半：
 ///
@@ -8690,7 +8690,7 @@ pub struct CrashAudit {
     /// 收工想最後一段是第四句：她沒當掉，行程還在，只是不抓畫面了。
     pub beat: crate::heartbeat::Presence,
     /// `started` / `ended` 是不是只是一個下限（升級那天回填的，見
-    /// [`migration_006`]）。
+    /// `migration_006`）。
     pub floor: bool,
 }
 
@@ -8779,7 +8779,7 @@ pub struct QueryLogStats {
     ///
     /// 中位數會把偶爾一次 4 秒的卡頓藏起來，而那一次正是使用者記得的那一次。
     pub p95_ms: i64,
-    /// 他自己標記成「這一題我本來已經忘了」的題數（見 [`MIGRATION_007`]）。
+    /// 他自己標記成「這一題我本來已經忘了」的題數（見 `MIGRATION_007`）。
     ///
     /// PHASES.md Phase 1 的第一條退場條件量的就是它。**這是整份總覽裡唯一一個
     /// 不是量出來的數字**——其他每一格都是她自己觀察到的，這一格是他按下去的。
@@ -8996,7 +8996,7 @@ pub struct DbStats {
     /// [`session_marks`](Self::session_marks)。
     pub system_events: i64,
     /// 上面那個數字裡，有幾列講的是**那場錄製本身**（`session_start` /
-    /// `session_end`，見 [`SystemKind::is_session_mark`]）。
+    /// `session_end`，見 [`crate::SystemKind::is_session_mark`]）。
     ///
     /// 存在的唯一理由是 [`nothing_recorded_left`](Self::nothing_recorded_left)
     /// 減得出來。她**下一次開始錄**寫的那一列 `session_start`，本來足以讓那個

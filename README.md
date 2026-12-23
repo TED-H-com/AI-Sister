@@ -14,7 +14,7 @@
 
 **專案介紹頁：** https://ted-h-com.github.io/AI-Sister/ · 英文版 https://ted-h-com.github.io/AI-Sister/en/
 
-**Status: v0.1.0-alpha.171**
+**Status: v0.1.0-alpha.172**
 
 AI-Sister 已完成本機記錄、OCR、L0 到 L3 記憶、本機 RAG、逐句可點出處，以及 Claude Code、
 Codex、Gemini CLI、Grok CLI 四種大腦登入。四姊妹與 13 位閨密共 17 位；角色圖、
@@ -38,6 +38,27 @@ AI-Sister 在本機執行最多三條查詢，再把命中的文字與出處交�
 
 下載請到 [官方網站](https://ted-h-com.github.io/AI-Sister/) 或
 [Releases](https://github.com/TED-H-com/AI-Sister/releases)。
+
+## 重連 CLI、查本機用量、查同意書
+
+**CLI 搬家後**，到「設定 → 大腦」找標成「原連線失效」的那一張。偵測到新位置後，
+按「重新連接」。登入和測試都成功才儲存，取消或失敗會保留原設定。若尚未偵測到，
+安裝後重開設定即可。模型由所選 CLI 決定。每次提問的標準輸出和錯誤輸出各限 4 MiB，
+超過就捨棄這次回覆。取消或逾時後，監督程序會清除這次橋接用的暫存目錄與 Grok 提問檔。
+
+**要查本機用量**，到「設定 → 用量與公開重置看板（選配）」，先填 session JSONL 的絕對目錄，
+再勾「讀本機 Codex／Claude session JSONL」。變更立即儲存，取消勾選即可停用。
+本機讀取和公開重置看板是兩個獨立開關，預設都關閉。
+
+- 只讀你填的那個目錄，往下最多 4 層。相對路徑不收，不展開 `~`，也不搜尋家目錄；
+  驗證檔、符號連結和 `.` 開頭的檔案與資料夾都不開。
+- 最新紀錄和額度快照各有自己的時間。讀到 0 就顯示 0，沒有剩餘額度資料就顯示「未知」。
+- 最多讀最近修改的 64 個 `.jsonl` 檔，每次合計 8 MiB，每行 256 KiB；超過 2 MiB 的檔案
+  整個不讀。遇到損壞或過長的行，或可能有 session 檔沒讀到，仍保留已讀到的用量並標示部分掃描。
+
+`sister consent` 列出四張同意書的狀態，不改動任何東西。簽在舊條文上的那張會標成不生效，
+並印出重簽指令（不在預設資料目錄時會帶 `--data-dir`）。前三張共用的條文改版後，第一次重簽
+只保留該次指定的幾張：只跑 `sister consent --grant local-recording`，其餘三張就回到未簽。
 
 ## Claude Code / Codex Skill
 
@@ -170,7 +191,7 @@ OCR 有沒有裝、哪幾條排除規則其實不生效，這比錄完 60 秒才
 Windows 上第二次開 `sister-desktop.exe` 只會請原本的桌面姊妹顯示並取得焦點；它不會
 再開一份，也不會因此停止或重啟 recorder。顯示／焦點本身仍列在下方真機人工確認。
 
-alpha.107 的安裝版設定頁另有一個**立即生效、預設關閉**的「登入 Windows 後啟動」
+alpha.107 的安裝版設定頁另有一個**立即生效、預設關閉**的「登入 Windows 後在背景啟動 AI-Sister」
 開關。真相只在目前使用者的
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`：值不存在是 `disabled`，只有
 `"<目前安裝的 sister-desktop.exe>" --ai-sister-login` 逐字相同才是 `enabled`；舊路徑、
@@ -727,7 +748,9 @@ Phase 0 的七天自我錄製與磁碟預算還沒達成；CPU／RAM 的真機�
 | [research/landscape.md](research/landscape.md) | 競品與生態現況（2026-08 查證）：Recall、Rewind/Limitless、Screenpipe、Everywhere、各家桌面 AI、computer-use 專案 |
 | [research/tech-stack.md](research/tech-stack.md) | 技術選型調查：per-OS capture、繁中 OCR、SQLite FTS5/向量、Tauri overlay、資源預算 |
 | [research/cost-model.md](research/cost-model.md) | LLM 成本試算（2026-08 實價）：四種架構情境的月費 |
-| [docs/PERSONA-GUIDELINES.md](docs/PERSONA-GUIDELINES.md) | Persona 角色定義、Prompt 邊界與微辯證原則，以及四層記憶保留與刪除模型 |
+| [docs/PERSONA-GUIDELINES.md](docs/PERSONA-GUIDELINES.md) | Persona 角色定義、Prompt 邊界與微辯證原則，以及四層記憶保留與刪除模型（英文） |
+| [docs/API_REFERENCE.md](docs/API_REFERENCE.md) | repo 內 workspace crate `sister-core`、`sister-usage` 的 Rust 介面（記憶、來源、本機用量）；沒有發布到 crates.io，版本之間不保證相容（英文） |
+| [docs/DEVELOPER_USAGE.md](docs/DEVELOPER_USAGE.md) | 用合成資料查一支電話、讀一份本機 session 用量報表，並重跑掃描計時（英文） |
 
 設計源頭是一場四模型（Claude / Gemini / Grok / ChatGPT）7 題 × 5 輪的 roundtable
 辯論；其逐字萃取屬私下對話，未公開，但所有收斂結論與判決理由都寫進了上面三份設計文件

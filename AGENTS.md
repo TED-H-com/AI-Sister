@@ -217,7 +217,7 @@ hands 或 WebView。
 
 7. **research/extracts/ 和 research/ted-repos-dna.md 是刻意不公開的**（`.gitignore` 裡，
    所以 clone 下來不會有——不要以為是誰刪掉了）。
-   這是 public repo（`teddashh/AI-Sister`）。不要把它們推上去，也不要引用裡面的逐字內容。
+   這是 public repo（`TED-H-com/AI-Sister`）。不要把它們推上去，也不要引用裡面的逐字內容。
 
 8. **切完 tag 要確認 release job 真的把 exe 發出去了。**
    Linux job 一紅，release job 會被靜靜跳過。

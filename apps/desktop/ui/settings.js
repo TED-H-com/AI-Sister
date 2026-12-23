@@ -991,7 +991,9 @@ let cloudOk = null;
  */
 let watchingNow = "unreadable";
 let brainCliView = null;
-let brainCliBusy = false;
+let brainCliGeneration = 0;
+let brainCliRunning = false;
+let brainCliCancelling = false;
 let brainCliMessage = null;
 let brainCliMessageBad = false;
 let savedPersonaId = null;
@@ -2056,6 +2058,15 @@ function paintUsage(raw, actionError = "") {
     message = "公開看板已開啟，還沒查過。";
   }
   const skipBits = [];
+  if (Number(raw?.local_files_capped) > 0) {
+    skipBits.push(`達讀取上限未讀 ${raw.local_files_capped} 個檔案`);
+  }
+  if (Number(raw?.local_skipped_large) > 0) {
+    skipBits.push(`過大檔案 ${raw.local_skipped_large} 個`);
+  }
+  if (Number(raw?.local_truncated_lines) > 0) {
+    skipBits.push(`過長資料 ${raw.local_truncated_lines} 行`);
+  }
   if (Number(raw?.local_skipped_deep) > 0) {
     skipBits.push(`深度超過上限的目錄 ${raw.local_skipped_deep} 個`);
   }
@@ -2086,12 +2097,14 @@ function paintUsage(raw, actionError = "") {
     const remaining =
       local.remaining_tokens == null ? "剩餘 token：未知" : `剩餘 token：${local.remaining_tokens}`;
     const observedAt = formatUtcStamp(local.observed_at_unix_ms);
-    const when = observedAt === "" ? "" : `；時間 ${observedAt}`;
+    const when = observedAt === "" ? "" : `；最新紀錄 ${observedAt}`;
+    const quotaAt = formatUtcStamp(local.quota_observed_at_unix_ms);
     const quota =
       local.quota_used_percent == null
         ? "額度快照：未知"
         : `額度快照已用 ${local.quota_used_percent}%`;
-    rows.push(`${local.name} ${observed}；${remaining}；${quota}${when}`);
+    const stamp = quotaAt && local.quota_used_percent != null ? `（${quotaAt}）` : "";
+    rows.push(`${local.name} ${observed}${when}；${remaining}；${quota}${stamp}`);
   }
   for (const product of raw?.products || []) {
     let reset = "公開看板沒有已驗證重置事件";
@@ -2112,49 +2125,123 @@ function paintUsage(raw, actionError = "") {
   el.usageBoard.textContent = rows.join("\n");
 }
 
-async function refreshUsage() {
+// 這一頁的編號，整頁存活期間不變。原生端拿 (page, sequence) 認出同一頁比較舊的
+// 存檔：後面那筆已經排到過，舊的就不寫。所以每一下都立刻送出，不等前一筆回來；
+// 他關掉視窗時，最後一下已經送出去了，不是留在這一頁裡排隊。
+const usagePage = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER);
+// 送出過的存檔筆數，也是最新那筆的 sequence。
+let usageRevision = 0;
+// 成功回覆記下過的最大 revision。回覆不照送出的順序回來。
+let usageAnswered = 0;
+// 還沒回來的存檔筆數。
+let usageSavesUnsettled = 0;
+// 存檔途中略過的重畫；最後一筆存檔回來後補讀一次。
+let usageReadOwed = false;
+// 卡上現在那句「用量設定沒有存好：…」，沒有就是空字串。
+let usageSaveFailure = "";
+
+// 讀取送出前記下：那時有沒有存檔在路上、送過幾筆。
+function usageReadMark() {
+  return { quiet: usageSavesUnsettled === 0, revision: usageRevision };
+}
+
+// 讀取期間只要碰過存檔，讀回來的可能是存檔之前的樣子：畫上去會把較舊的值放回
+// 控制項，他下一下就帶著那個值送出去。這種回覆丟掉。
+function usageReadMayPaint(mark) {
+  if (mark.quiet && usageSavesUnsettled === 0 && usageRevision === mark.revision) return true;
+  if (usageSavesUnsettled > 0) {
+    // 最後一筆存檔回來後的補讀會畫。
+    usageReadOwed = true;
+  } else if (usageSaveFailure !== "") {
+    // 卡上是較舊的樣子加上沒存好那句；重讀一次畫出真正存下的，那句留著。
+    void refreshUsage(usageSaveFailure);
+  }
+  // 否則卡上已經是最新那筆存檔自己的回覆。
+  return false;
+}
+
+// `actionError` 是補讀時要留在卡上的那句「沒有存好」。
+async function refreshUsage(actionError = "") {
   if (!el.usageSection) return null;
   if (invoke === null) {
     paintUsage(null, "這一頁不在 AI-Sister desktop 裡，沒有讀取用量。");
     return null;
   }
+  const mark = usageReadMark();
   try {
     const raw = await invoke("usage_status_read");
-    paintUsage(raw);
+    if (!usageReadMayPaint(mark)) return null;
+    usageSaveFailure = actionError;
+    paintUsage(raw, actionError);
     return raw;
   } catch (err) {
-    paintUsage(null, `問不到用量狀態：${String(err?.message ?? err)}`);
+    if (!usageReadMayPaint(mark)) return null;
+    const readFailure = `問不到用量狀態：${String(err?.message ?? err)}`;
+    usageSaveFailure = actionError;
+    paintUsage(null, actionError ? `${actionError}\n${readFailure}` : readFailure);
     return null;
   }
 }
 
 async function setUsageConfig(event) {
   if (!isTrustedUserAction(event) || invoke === null) return;
+  const revision = ++usageRevision;
+  usageSavesUnsettled++;
+  // 上一句沒存好留在卡上，等這一筆回來再換；之後只看這一筆的結果。
+  usageSaveFailure = "";
+  const request = {
+    enabled: el.usagePublicEnabled?.checked === true,
+    reactionEnabled: el.usageReaction?.checked === true,
+    localSessionsEnabled: el.usageLocalEnabled?.checked === true,
+    localSessionsDir: el.usageLocalDir?.value ?? "",
+    ticket: { page: usagePage, sequence: revision },
+  };
   try {
-    const raw = await invoke("usage_public_status_set", {
-      enabled: el.usagePublicEnabled?.checked === true,
-      reactionEnabled: el.usageReaction?.checked === true,
-      localSessionsEnabled: el.usageLocalEnabled?.checked === true,
-      localSessionsDir: el.usageLocalDir?.value ?? "",
-    });
-    try {
-      paintUsage(raw);
-    } catch {
-      // 設定已經存好。重畫失敗不改口成沒有存好。
-      // 畫面會停在重畫寫到一半的樣子——這裡修不了那件事（painter 是同步的，
-      // 再呼叫一次會丟在同一行）。這裡只負責不要說謊。
+    const raw = await invoke("usage_public_status_set", request);
+    if (revision === usageRevision) {
+      usageAnswered = revision;
+      usageSaveFailure = "";
+      try {
+        paintUsage(raw);
+      } catch {
+        // 設定已經存好。重畫失敗不改口成沒有存好。
+        // 畫面會停在重畫寫到一半的樣子——這裡修不了那件事（painter 是同步的，
+        // 再呼叫一次會丟在同一行）。這裡只負責不要說謊。
+      }
+    } else if (revision > usageAnswered) {
+      // 被後面蓋過：不重畫，控制項留著他最後選的樣子。只記下目前真正存下的；
+      // 比這筆更新的回覆已經記過時，這筆就什麼都不算。
+      usageAnswered = revision;
+      usageStatus = raw;
+      // 最新那筆已經失敗回來：卡上換成真正存下的樣子，沒存好那句留著。
+      if (usageSaveFailure !== "") paintUsage(raw, usageSaveFailure);
     }
   } catch (err) {
-    paintUsage(usageStatus, `用量設定沒有存好：${String(err?.message ?? err)}`);
+    // 被蓋過的那筆失敗不說話：後面那筆帶著四格完整的值，由它說話。
+    if (revision === usageRevision) {
+      usageSaveFailure = `用量設定沒有存好：${String(err?.message ?? err)}`;
+      paintUsage(usageStatus, usageSaveFailure);
+    }
+  } finally {
+    usageSavesUnsettled--;
+    if (usageSavesUnsettled === 0 && usageReadOwed) {
+      usageReadOwed = false;
+      void refreshUsage(usageSaveFailure);
+    }
   }
 }
 
 async function refreshUsageBoard(event) {
   if (!isTrustedUserAction(event) || invoke === null) return;
+  const mark = usageReadMark();
   try {
     const raw = await invoke("usage_public_status_refresh");
+    if (!usageReadMayPaint(mark)) return;
+    usageSaveFailure = "";
     paintUsage(raw);
   } catch (err) {
+    if (!usageReadMayPaint(mark)) return;
+    usageSaveFailure = "";
     paintUsage(usageStatus, `公開看板沒有查到：${String(err?.message ?? err)}`);
   }
 }
@@ -2363,11 +2450,16 @@ function apply(s) {
 
 const BRAIN_PROVIDER_IDS = Object.freeze(["claude", "codex", "gemini", "grok"]);
 
+function canConnectBrainCli(provider) {
+  return provider?.can_connect ?? (provider?.installed === true);
+}
+
 function validBrainCliView(next) {
   if (
     !Array.isArray(next?.providers) ||
     next.providers.length !== BRAIN_PROVIDER_IDS.length ||
     (!BRAIN_PROVIDER_IDS.includes(next?.selected) && next?.selected !== null) ||
+    (next?.selected_missing !== undefined && typeof next.selected_missing !== "boolean") ||
     typeof next?.custom_configured !== "boolean" ||
     typeof next?.busy !== "boolean"
   ) {
@@ -2378,7 +2470,11 @@ function validBrainCliView(next) {
       provider?.id === BRAIN_PROVIDER_IDS[index] &&
       typeof provider.label === "string" &&
       typeof provider.installed === "boolean" &&
+      (provider.can_connect === undefined || typeof provider.can_connect === "boolean") &&
       (provider.version === null || typeof provider.version === "string") &&
+      (provider.alternative == null ||
+        (provider.selected && canConnectBrainCli(provider) &&
+          (provider.alternative.version === null || typeof provider.alternative.version === "string"))) &&
       typeof provider.selected === "boolean" &&
       provider.selected === (next.selected === provider.id),
   );
@@ -2389,12 +2485,17 @@ function setBrainCliView(next) {
     throw new Error("CLI 狀態格式不符合這一版 AI-Sister");
   }
   brainCliView = next;
-  brainCliBusy = next.busy;
+  if (!next.busy) brainCliCancelling = false;
+}
+
+function brainCliBusy() {
+  return brainCliRunning || brainCliView?.busy === true;
 }
 
 function paintBrain() {
   const selected = brainCliView?.selected ?? null;
-  const busy = brainCliBusy || brainCliView?.busy === true;
+  const missing = brainCliView?.selected_missing === true;
+  const busy = brainCliBusy();
   for (const providerId of BRAIN_PROVIDER_IDS) {
     const nodes = el.brainProviders[providerId];
     const provider = brainCliView?.providers?.find((item) => item.id === providerId);
@@ -2402,29 +2503,37 @@ function paintBrain() {
     const active = selected === providerId;
     nodes.card?.classList.toggle("active", active);
     if (nodes.status) {
-      nodes.status.textContent = !provider
-        ? "正在偵測…"
-        : !installed
-          ? "未安裝"
-          : active
-            ? provider.version
-              ? `已選用 · ${provider.version}`
-              : "已選用"
-            : provider.version ?? "已安裝";
+      if (!provider) {
+        nodes.status.textContent = "正在偵測…";
+      } else if (active) {
+        const current = missing
+          ? "原連線失效"
+          : provider.version ? `已選用 · ${provider.version}` : "已選用";
+        const other = provider.alternative;
+        nodes.status.textContent = !other
+          ? current
+          : other.version ? `${current} · 另找到 ${other.version}` : `${current} · 另有安裝位置`;
+      } else {
+        nodes.status.textContent = installed ? provider.version ?? "已安裝" : "未安裝";
+      }
     }
     if (nodes.action) {
-      nodes.action.textContent = active ? "重新登入" : "登入並選用";
-      nodes.action.disabled = unreadable || busy || !installed;
+      nodes.action.textContent = !active
+        ? "登入並選用"
+        : missing
+          ? "重新連接"
+          : provider?.alternative ? "登入並改用" : "重新登入";
+      nodes.action.disabled = unreadable || busy || !canConnectBrainCli(provider);
     }
   }
 
   if (el.brainTest) {
     el.brainTest.hidden = selected === null;
-    el.brainTest.disabled = unreadable || busy || selected === null;
+    el.brainTest.disabled = unreadable || busy || selected === null || missing;
   }
   if (el.brainCancel) {
     el.brainCancel.hidden = !busy;
-    el.brainCancel.disabled = false;
+    el.brainCancel.disabled = brainCliCancelling;
   }
   if (!el.brainSay) return;
   if (unreadable) {
@@ -2445,8 +2554,15 @@ function paintBrain() {
       : "選一個已安裝的 CLI。";
     return;
   }
-  const label =
-    brainCliView.providers.find((provider) => provider.id === selected)?.label ?? selected;
+  const current = brainCliView.providers.find((provider) => provider.id === selected);
+  const label = current?.label ?? selected;
+  if (missing) {
+    el.brainSay.classList.add("bad");
+    el.brainSay.textContent = canConnectBrainCli(current)
+      ? `找不到原本的 ${label} 連線。按「重新連接」登入並測試，成功後才會更改設定。`
+      : `找不到原本的 ${label}。安裝後重開設定，或選用其他已安裝的 CLI。`;
+    return;
+  }
   if (cloudOk === null) {
     el.brainSay.textContent = `${label} 已接好。`;
     return;
@@ -2459,70 +2575,76 @@ function paintBrain() {
   el.brainSay.textContent = `${label} 已接好，會接手每個文字問題並查本機記憶。`;
 }
 
-async function refreshBrainCli() {
-  if (invoke === null) return null;
-  const next = await invoke("brain_cli_read");
-  setBrainCliView(next);
-  brainCliMessage = null;
-  brainCliMessageBad = false;
+async function refreshBrainCli(generation, keepMessage = false) {
+  if (invoke === null || generation !== brainCliGeneration) return;
+  try {
+    const next = await invoke("brain_cli_read");
+    // 登入或測試自己會帶回結果，途中重讀的忙碌狀態不能留到結束後。
+    if (generation !== brainCliGeneration || brainCliRunning) return;
+    setBrainCliView(next);
+  } catch (err) {
+    if (generation !== brainCliGeneration || brainCliRunning || keepMessage) return;
+    throw err;
+  }
+  if (!keepMessage) {
+    brainCliMessage = null;
+    brainCliMessageBad = false;
+  }
   paintBrain();
-  return next;
 }
 
-async function connectBrainCli(providerId, event) {
-  if (event?.isTrusted !== true || invoke === null || brainCliBusy || unreadable) return;
-  brainCliBusy = true;
+async function runBrainCli(event, providerId = null) {
+  if (event?.isTrusted !== true || invoke === null || brainCliBusy() || unreadable) return;
+  ++brainCliGeneration;
+  brainCliRunning = true;
   brainCliMessageBad = false;
-  brainCliMessage =
-    providerId === "gemini"
+  brainCliMessage = providerId === null
+    ? "正在測試目前的大腦…"
+    : providerId === "gemini"
       ? "Gemini 登入視窗已開啟。完成 Google 登入後輸入 /quit；接著會自動測試。"
       : "登入視窗已開啟；完成後會自動測試。";
   paintBrain();
   try {
-    const outcome = await invoke("brain_cli_connect", { provider: providerId });
+    const outcome = providerId === null
+      ? await invoke("brain_cli_test")
+      : await invoke("brain_cli_connect", { provider: providerId });
     setBrainCliView(outcome.brain);
-    brainCliMessage = `${outcome.label} 已登入、測通並設為大腦。`;
+    brainCliMessage = providerId === null
+      ? `${outcome.label} 測試通過。`
+      : `${outcome.label} 已登入、測通並設為大腦。`;
     brainCliMessageBad = false;
   } catch (err) {
     brainCliMessage = String(err?.message ?? err);
     brainCliMessageBad = true;
   } finally {
-    brainCliBusy = false;
+    // 先讓這次的取消回條失效，再顯示最後結果。
+    ++brainCliGeneration;
+    brainCliRunning = false;
+    brainCliCancelling = false;
     paintBrain();
   }
-}
-
-async function testBrainCli(event) {
-  if (event?.isTrusted !== true || invoke === null || brainCliBusy || unreadable) return;
-  brainCliBusy = true;
-  brainCliMessage = "正在測試目前的大腦…";
-  brainCliMessageBad = false;
-  paintBrain();
-  try {
-    const outcome = await invoke("brain_cli_test");
-    setBrainCliView(outcome.brain);
-    brainCliMessage = `${outcome.label} 測試通過。`;
-    brainCliMessageBad = false;
-  } catch (err) {
-    brainCliMessage = String(err?.message ?? err);
-    brainCliMessageBad = true;
-  } finally {
-    brainCliBusy = false;
-    paintBrain();
-  }
+  // 失敗回條沒有附最新狀態，補讀時保留失敗原因。
+  if (brainCliMessageBad) await refreshBrainCli(brainCliGeneration, true);
 }
 
 async function cancelBrainCli(event) {
-  if (event?.isTrusted !== true || invoke === null || !brainCliBusy) return;
-  el.brainCancel.disabled = true;
+  if (event?.isTrusted !== true || invoke === null || !brainCliBusy() || brainCliCancelling) return;
+  const generation = brainCliGeneration;
+  brainCliCancelling = true;
+  paintBrain();
   try {
     const accepted = await invoke("brain_cli_cancel");
+    if (generation !== brainCliGeneration || !brainCliBusy()) return;
+    brainCliCancelling = accepted && brainCliRunning;
     brainCliMessage = accepted ? "正在取消…" : "登入或測試已經結束。";
     brainCliMessageBad = false;
+    // 重開設定時已在進行的工作，這一頁收不到它的完成回條。
+    if (!brainCliRunning) await refreshBrainCli(generation);
   } catch (err) {
+    if (generation !== brainCliGeneration || !brainCliBusy()) return;
     brainCliMessage = String(err?.message ?? err);
     brainCliMessageBad = true;
-    el.brainCancel.disabled = false;
+    brainCliCancelling = false;
   }
   paintBrain();
 }
@@ -2675,6 +2797,7 @@ async function load() {
   }
   // 前兩份都不讀 config；Azure 那份即使 config 壞掉也會獨立回報 credential
   // 狀態。先各自送出去，後面仍 await，讓呼叫 load() 的人拿到穩定畫面。
+  const brainGeneration = brainCliGeneration;
   const personaAssetsRead = refreshPersonaAssets();
   const loginStartupRead = refreshLoginStartup();
   const platformAccessRead = refreshPlatformAccess();
@@ -2687,7 +2810,7 @@ async function load() {
     setUnreadable(false);
     say("");
     await refreshPersonaVoice();
-    await refreshBrainCli();
+    await refreshBrainCli(brainGeneration);
     await refreshBrainFacts();
     paintBrain();
     await relint();
@@ -3156,10 +3279,10 @@ el.platformAxOpen?.addEventListener("click", (event) =>
 globalThis.addEventListener("focus", () => void refreshPlatformAccess());
 for (const providerId of BRAIN_PROVIDER_IDS) {
   el.brainProviders[providerId].action?.addEventListener("click", (event) =>
-    void connectBrainCli(providerId, event),
+    void runBrainCli(event, providerId),
   );
 }
-el.brainTest?.addEventListener("click", (event) => void testBrainCli(event));
+el.brainTest?.addEventListener("click", (event) => void runBrainCli(event));
 el.brainCancel?.addEventListener("click", (event) => void cancelBrainCli(event));
 el.personaEnabled?.addEventListener("change", paintPersonaSettings);
 el.personaId?.addEventListener("change", paintPersonaSettings);
@@ -3183,6 +3306,11 @@ el.usageLocalDir?.addEventListener("change", (event) => void setUsageConfig(even
 el.usageRefresh?.addEventListener("click", (event) => void refreshUsageBoard(event));
 globalThis.__TAURI__?.event
   ?.listen?.("usage-status-changed", () => {
+    // 存檔途中原生端也會送這個事件；這時讀回來的可能比他的選擇舊，等存檔都回來再補讀。
+    if (usageSavesUnsettled > 0) {
+      usageReadOwed = true;
+      return;
+    }
     void refreshUsage();
   })
   ?.catch?.(() => {});

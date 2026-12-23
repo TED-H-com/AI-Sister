@@ -19,7 +19,7 @@
 //! - 過了 `text_days`：整列連同文字、事實、FTS 索引一起消失。
 //!
 //! 一場錄製的紀錄（`sessions`）跟著它記下來的東西走：最後一列消失的時候，
-//! 那一列也走。見 [`delete_empty_sessions`]。
+//! 那一列也走。見 `delete_empty_sessions`。
 //!
 //! ## 順序：先刪檔案，再改資料庫
 //!
@@ -92,7 +92,7 @@ pub struct PruneReport {
     /// 意義就是「真的跑之前先看清楚」，而一份不提它的預覽，看清楚的正好不是
     /// 最該看清楚的那一格。
     pub marks_deleted: u64,
-    /// 整場消失的錄製紀錄數（`sessions` 那張表）。見 [`delete_empty_sessions`]。
+    /// 整場消失的錄製紀錄數（`sessions` 那張表）。見 `delete_empty_sessions`。
     ///
     /// 它不是「那段時間裡她錄了幾場」——是**這一次之後，一列都不剩的那幾場**。
     /// 一場橫跨邊界的錄製不會算進來，因為窗外那一半還在。
@@ -497,7 +497,7 @@ impl crate::db::Db {
     /// 以前這裡不收這個參數，於是它照著資料庫的 `image_bytes` 算出一個
     /// 「會放出 1.2 GB」——而手動清空過 `frames/`、或從一份沒帶 `--with-frames`
     /// 的備份還原之後，那 1.2 GB 一個位元組都放不出來。真的跑那一支早就
-    /// 只認 `remove_file` 成功的那幾個（見 [`delete_files`]），把差額記在
+    /// 只認 `remove_file` 成功的那幾個（見 `delete_files`），把差額記在
     /// `missing`；預覽是唯一還在照資料庫講話的地方，而它正是那個**決定要不要
     /// 刪**的畫面。
     pub fn prune_preview(
@@ -828,7 +828,7 @@ impl crate::db::Db {
     ///
     /// **包括 `sessions`。**那句話寫在這裡很久，而那張表以前誰都不刪：留下來
     /// 的那一列說的是「那天 13:02 到 17:44 她在錄」。條件不是時間窗而是「還有
-    /// 沒有人指著它」，見 [`delete_empty_sessions`]。
+    /// 沒有人指著它」，見 `delete_empty_sessions`。
     ///
     /// ## 邊界
     ///

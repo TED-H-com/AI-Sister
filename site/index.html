@@ -9,10 +9,11 @@
     />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+      content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
     />
     <meta name="theme-color" content="#f4eadb" />
     <title>AI-Sister：記得你昨天在做什麼</title>
+    <link rel="icon" type="image/webp" href="./assets/personas/chatgpt.webp" />
     <link rel="canonical" href="https://ted-h-com.github.io/AI-Sister/" />
     <link rel="alternate" hreflang="zh-Hant" href="https://ted-h-com.github.io/AI-Sister/" />
     <link rel="alternate" hreflang="en" href="https://ted-h-com.github.io/AI-Sister/en/" />
@@ -190,7 +191,7 @@
         </div>
         <div class="fd-story" id="fd-sec-cli">
           <h3>用你最後設好的</h3>
-          <p>可以接四支 CLI，每一題只叫你最後設好的那支。</p>
+          <p>可以接四支 CLI，每一題只叫你最後設好的那支。CLI 搬家後，到「設定 → 大腦」找標成「原連線失效」的那一張，偵測到新位置後按「重新連接」；登入、測試都通過才換到新位置，取消或失敗會保留原設定。</p>
           <figure class="fd" data-fd="{&quot;columns&quot;:[[0],[1]],&quot;core&quot;:1,&quot;lanes&quot;:[&quot;Claude Code&quot;,&quot;Codex CLI&quot;,&quot;Gemini CLI&quot;,&quot;Grok CLI&quot;],&quot;selectedLane&quot;:0}">
             <ol class="fd-legend">
             <li class="fd-node" data-step="0" data-tone="neutral" data-icon="chat"><span class="fd-head"><span class="fd-chip"></span><span class="fd-step" aria-hidden="true">01</span></span><p class="fd-title">打一句進去</p><p class="fd-note">會再讀一次你存下的選擇，程式自己不挑廠商。</p><span class="fd-link" aria-hidden="true"></span></li>
@@ -199,6 +200,24 @@
             <ul class="fd-ticks"><li>四支都能接</li><li>只跑最後設好的</li><li>其他的不叫</li></ul>
             <figcaption>沒有預設廠商。亮起來的是你設好的那支，不是推薦。</figcaption>
           </figure>
+        </div>
+        <div class="fd-story" id="fd-sec-usage">
+          <h3>這次讀到了多少用量？</h3>
+          <p>在「設定 → 用量與公開重置看板（選配）」填入絕對目錄，再開啟本機讀取。這一項預設關閉。</p>
+          <figure class="fd" data-fd="{&quot;columns&quot;:[[0],[1],[2]],&quot;core&quot;:1}">
+            <ol class="fd-legend">
+            <li class="fd-node" data-step="0" data-tone="neutral" data-icon="ledger"><span class="fd-head"><span class="fd-chip"></span><span class="fd-step" aria-hidden="true">01</span></span><p class="fd-title">指定目錄</p><p class="fd-note">只讀 Codex 和 Claude 的 JSONL，略過驗證檔。</p><span class="fd-link" aria-hidden="true"></span></li>
+            <li class="fd-node" data-step="1" data-tone="accent" data-icon="check"><span class="fd-head"><span class="fd-chip"></span><span class="fd-step" aria-hidden="true">02</span></span><p class="fd-title">保留有效紀錄</p><p class="fd-note">遇到損壞或過長的行，標示部分掃描。</p><span class="fd-link" aria-hidden="true"></span></li>
+            <li class="fd-node" data-step="2" data-tone="info" data-icon="clock"><span class="fd-head"><span class="fd-chip"></span><span class="fd-step" aria-hidden="true">03</span></span><p class="fd-title">分開看時間</p><p class="fd-note">用量和額度快照分列。剩餘額度沒量到就顯示未知。</p></li>
+            </ol>
+            <ul class="fd-ticks"><li>最多 64 個檔案</li><li>每次最多 8 MiB</li><li>每行最多 256 KiB</li></ul>
+            <figcaption>只讀你填的那個絕對目錄，往下最多 4 層，不搜尋家目錄。超過 2 MiB 的檔案整個不讀，並標示部分掃描。</figcaption>
+          </figure>
+          <details>
+            <summary>看一筆用量範例與同意書指令</summary>
+            <p>例如讀到 17 個 token，下一行卻損壞，設定頁仍會顯示 17 和「部分掃描」。公開重置看板另行開啟，無法用來推算個人餘額。</p>
+            <p>執行 <code>sister consent</code> 會列出四張同意書的狀態，不改動任何東西。簽在舊條文上的那張會標成不生效，並印出重簽指令。前三張共用的條文改版後，只跑 <code>sister consent --grant local-recording</code> 會讓其餘三張回到未簽。</p>
+          </details>
         </div>
         <div class="fd-story" id="fd-sec-speak">
           <h3>開口前先過一關</h3>

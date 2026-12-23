@@ -265,14 +265,19 @@ export function watchNonsense() {
  *   而那是另一個元素、另一個開場狀態。現在這份 HTML 上剛好沒有這種名字
  *   （驗過），但這條規則不該靠「剛好」。
  */
-function tagFor(html, sel) {
-  const clean = html.replace(/<!--[\s\S]*?-->/g, "");
+export function tagFor(html, sel) {
   const attr = sel.startsWith("#") ? `id="${sel.slice(1)}"` : sel.replace(/[[\]]/g, "");
   const quoted = attr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   // 後面要接屬性的結尾（空白、`=`、`>`、引號），才不會把 `data-say` 認成
   // `data-say-more` 的前半截。
-  const m = clean.match(new RegExp(`<[^>]*${quoted}(?=[\\s=>"'])[^>]*>`));
-  return m === null ? null : m[0];
+  const pattern = new RegExp(`<[^>]*${quoted}(?=[\\s=>"'])[^>]*>`);
+  // 註解不是刪掉再接起來：那會把註解兩側的字黏成一個原本不存在的標籤。
+  // 逐段找，每一段都是瀏覽器真的會解析成標記的那部分；沒收尾的 `<!--` 吃到檔尾。
+  for (const part of html.split(/<!--[\s\S]*?(?:-->|$)/u)) {
+    const m = part.match(pattern);
+    if (m !== null) return m[0];
+  }
+  return null;
 }
 
 /**

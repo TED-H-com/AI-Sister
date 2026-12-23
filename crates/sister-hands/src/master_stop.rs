@@ -52,7 +52,7 @@ fn dir_state(data_dir: &Path) -> DirState {
         // protocol through it. This is not a namespace pin: moving/replacing
         // the path (or retargeting an ancestor) while AI-Sister is running
         // requires same-user filesystem mutation and remains out of scope.
-        Ok(entry) if data_dir_entry_is_indirection(&entry) => DirState::Unreadable,
+        Ok(entry) if is_indirection(&entry) => DirState::Unreadable,
         Ok(entry) if entry.is_dir() => DirState::Dir,
         Ok(_) => DirState::NotADir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => DirState::Absent,
@@ -60,18 +60,16 @@ fn dir_state(data_dir: &Path) -> DirState {
     }
 }
 
-fn data_dir_entry_is_indirection(metadata: &Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
+fn is_indirection(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return true;
+        }
     }
-    #[cfg(not(windows))]
-    false
+    metadata.file_type().is_symlink()
 }
 
 fn decide(child: Result<bool, ()>, dir: DirState) -> bool {
@@ -123,19 +121,10 @@ fn stop_requested(data_dir: &Path) -> bool {
     }
 }
 
-fn opened_handle_is_regular(metadata: &Metadata) -> bool {
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return false;
-        }
-    }
-    true
+/// 驗證已開啟的控制檔與鎖。路徑開啟時仍須禁止跟隨連結。
+/// 需要單一 hard link 的全停協定另驗連結數。
+pub fn opened_handle_is_regular(metadata: &Metadata) -> bool {
+    metadata.is_file() && !is_indirection(metadata)
 }
 
 fn opened_file_has_single_link(_file: &File, _metadata: &Metadata) -> bool {

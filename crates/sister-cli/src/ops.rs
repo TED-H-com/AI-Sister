@@ -1411,10 +1411,10 @@ impl Emptiness {
     /// **此刻正在錄**」，而同一份 doctor 底下兩行寫著「有一個 sister record
     /// **正在起來**……還沒開始記東西」。同一頁，兩句互相打臉，第十八次。
     ///
-    /// 再上一版收 `Option<Phase>`，於是 `Thinking` 掉進 `None` → [`Barren`]：
+    /// 再上一版收 `Option<Phase>`，於是 `Thinking` 掉進 `None` → [`Self::Barren`]：
     /// 按下停止之後那兩分鐘，空資料庫上這四頁說「多半是 `capture.enabled =
     /// false`」，而同一份 doctor 六行之隔說行程還在。想最後一段不是一種新的
-    /// 空（東西沒進來的理由還是「她跑過、沒存到」），所以走 [`Barren`]——但
+    /// 空（東西沒進來的理由還是「她跑過、沒存到」），所以走 [`Self::Barren`]——但
     /// 要列出來，不能靠 `_`。
     ///
     /// [`Presence`]: sister_core::heartbeat::Presence
@@ -1718,11 +1718,10 @@ pub mod consent {
             };
             println!("→ 她可以錄，而且{frames}。");
         } else if c.get(Sheet::LocalRecording).is_some() {
+            let version = sister_core::consent::VERSION;
+            let grant = cmd(data_dir, "consent --grant local-recording");
             println!(
-                "→ **她不會開始錄**：條文改版了（現在是第 {} 版），要重簽一次。\n  \
-                 `{}`",
-                cmd(data_dir, "consent --grant local-recording"),
-                sister_core::consent::VERSION
+                "→ **她不會開始錄**：條文改版了（現在是第 {version} 版），要重簽一次。\n  `{grant}`"
             );
         } else {
             println!(
@@ -10262,7 +10261,7 @@ pub mod watch {
     }
     /// 這一趟要不要送那一則系統通知。
     ///
-    /// 錯誤路徑不送——見 [`run_with`]。閃爍和那一聲兩邊都照發。
+    /// 錯誤路徑不送——見 `run_with`。閃爍和那一聲兩邊都照發。
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(crate) enum Toast {
         Send,
@@ -11043,7 +11042,7 @@ pub mod watch {
                         how: sister_core::brain::OutboundOutcome::BadJson,
                     },
                     Look::Asked {
-                        verdict: Verdict::NoAnswer { .. },
+                        verdict: Verdict::NoAnswer { .. } | Verdict::SentWithoutReply { .. },
                         ..
                     } => sister_core::watch::DeadlineLastRound::NoAnswer {
                         how: sister_core::brain::OutboundOutcome::NoAnswer,
@@ -18436,7 +18435,7 @@ pub mod stats {
         }
     }
 
-    /// 「事件」整行——理由和 [`sessions_line`] 一模一樣，只是換一張表。
+    /// 「事件」整行——理由和 `sessions_line` 一模一樣，只是換一張表。
     ///
     /// `system_events` 裡有兩種列講的是**那場錄製本身**（開始／結束），不是她
     /// 記下來的東西。一顆剛被清空的資料庫上，她一開始錄，「系統」那個位置就會
@@ -19513,7 +19512,7 @@ pub mod doctor {
     /// 因為那兩個數字數的是**活下來的那幾場**。一場「開起來、還沒讀到第一張畫
     /// 面就死掉」的錄製沒有內容，於是下一次 `prune` 連它的紀錄一起刪掉，分子
     /// 和分母同時少一——她死得越早，這一格讀起來越乾淨。整段理由在
-    /// [`sister_core::db::migration_006`] 的註解裡，那裡也有實測。
+    /// `sister_core::db::migration_006` 的註解裡，那裡也有實測。
     ///
     /// # 這一支為什麼不收 `occupied`
     ///
@@ -25171,7 +25170,7 @@ pub mod replay {
     use std::io::{BufRead, Seek, SeekFrom, Write};
     use std::str::FromStr;
 
-    /// 真實資料的安全出口：DB API 直接回 [`DraftCorpus`](sister_core::replay::DraftCorpus)，
+    /// 真實資料的安全出口：DB API 直接回 [`DraftCorpus`]，
     /// 呼叫端碰不到尚未去敏的中間 corpus。
     pub fn export_corpus(
         data_dir: &Path,

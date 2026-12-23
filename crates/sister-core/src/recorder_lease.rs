@@ -5,8 +5,9 @@
 //! 的是對同一檔案做 nonblocking whole-file exclusive lock 的結果。
 
 use fs4::{FileExt, TryLockError};
+use sister_hands::master_stop::opened_handle_is_regular;
 use std::fmt;
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -174,21 +175,6 @@ pub fn try_acquire(data_dir: &Path) -> Result<RecorderLease, AcquireError> {
             source,
         }),
     }
-}
-
-fn opened_handle_is_regular(metadata: &Metadata) -> bool {
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return false;
-        }
-    }
-    true
 }
 
 #[cfg(test)]

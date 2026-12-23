@@ -10,11 +10,12 @@ use crate::model::{
 };
 use crate::{Error, Result};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::SystemTime;
 
 pub const MAX_JSONL_FILES: usize = 64;
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -61,35 +62,34 @@ fn read_configured_root(root: &Path) -> Result<LocalUsageReport> {
         return Err(Error::LocalPathMissing);
     }
     let mut skips = WalkSkips::default();
-    let mut files = Vec::new();
+    let mut files = BinaryHeap::new();
     collect_jsonl(&canonical, 0, &mut files, &mut skips)?;
-    files.sort_by(|a, b| b.mtime.cmp(&a.mtime).then(a.path.cmp(&b.path)));
-    let files_found = files.len() as u32;
-    let files_capped = files.len().saturating_sub(MAX_JSONL_FILES) as u32;
-    files.truncate(MAX_JSONL_FILES);
+    let files = files.into_sorted_vec();
+    let files_found = (files.len() as u32).saturating_add(skips.capped);
+    let files_capped = skips.capped;
 
     let mut bytes_budget = MAX_TOTAL_BYTES;
     let mut files_read = 0_u32;
     let mut files_skipped_large = 0_u32;
     let mut truncated_lines = 0_u32;
-    let mut hit_byte_cap = false;
+    let mut incomplete_file = false;
     let mut codex = ProductAcc::new(ProductId::Codex, "codex-session-jsonl");
     let mut claude = ProductAcc::new(ProductId::Claude, "claude-session-jsonl");
 
     for file in &files {
-        let meta = fs::metadata(&file.path).map_err(|_| Error::LocalIo)?;
-        if meta.len() > MAX_FILE_BYTES {
+        let (opened, size) = open_jsonl_file(&file.path)?;
+        if size > MAX_FILE_BYTES {
             files_skipped_large += 1;
             continue;
         }
         if bytes_budget == 0 {
-            hit_byte_cap = true;
+            incomplete_file = true;
             break;
         }
-        let scan = parse_jsonl_file(&file.path, &mut bytes_budget, &mut codex, &mut claude)?;
+        let scan = parse_jsonl_file(opened, &mut bytes_budget, &mut codex, &mut claude)?;
         truncated_lines += scan.truncated_lines;
-        if scan.hit_file_cap {
-            hit_byte_cap = true;
+        if scan.hit_file_cap || scan.malformed {
+            incomplete_file = true;
         }
         files_read += 1;
         codex.flush_file();
@@ -115,7 +115,7 @@ fn read_configured_root(root: &Path) -> Result<LocalUsageReport> {
     let scan_complete = files_capped == 0
         && files_skipped_large == 0
         && truncated_lines == 0
-        && !hit_byte_cap
+        && !incomplete_file
         && skips.deep == 0
         && skips.symlink == 0
         && skips.hidden_maybe_session == 0;
@@ -141,6 +141,7 @@ fn read_configured_root(root: &Path) -> Result<LocalUsageReport> {
 
 #[derive(Default)]
 struct WalkSkips {
+    capped: u32,
     auth: u32,
     deep: u32,
     symlink: u32,
@@ -149,15 +150,17 @@ struct WalkSkips {
     hidden_maybe_session: u32,
 }
 
+// Heap root is the oldest candidate, with deterministic path order for ties.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct FoundFile {
+    mtime: Reverse<Option<SystemTime>>,
     path: PathBuf,
-    mtime: u64,
 }
 
 fn collect_jsonl(
     dir: &Path,
     depth: u32,
-    files: &mut Vec<FoundFile>,
+    files: &mut BinaryHeap<FoundFile>,
     skips: &mut WalkSkips,
 ) -> Result<()> {
     if depth > MAX_WALK_DEPTH {
@@ -194,16 +197,15 @@ fn collect_jsonl(
             collect_jsonl(&path, depth + 1, files, skips)?;
             continue;
         }
-        if !name.ends_with(".jsonl") {
+        if !file_type.is_file() || !name.ends_with(".jsonl") {
             continue;
         }
-        let mtime = fs::metadata(&path)
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|when| when.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let mtime = Reverse(entry.metadata().and_then(|m| m.modified()).ok());
         files.push(FoundFile { path, mtime });
+        if files.len() > MAX_JSONL_FILES {
+            files.pop();
+            skips.capped = skips.capped.saturating_add(1);
+        }
     }
     Ok(())
 }
@@ -216,94 +218,116 @@ fn is_auth_name(name: &str) -> bool {
         || lower.ends_with(".token")
 }
 
+#[cfg(any(windows, test))]
+fn is_reparse_point(attributes: u32) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+// 列舉後路徑可能已被替換。開檔時不跟隨連結，也不等 FIFO 的寫入端。
+fn open_jsonl_file(path: &Path) -> Result<(File, u64)> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|_| Error::LocalIo)?;
+    let meta = file.metadata().map_err(|_| Error::LocalIo)?;
+    if !meta.is_file() {
+        return Err(Error::LocalIo);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if is_reparse_point(meta.file_attributes()) {
+            return Err(Error::LocalIo);
+        }
+    }
+    Ok((file, meta.len()))
+}
+
 struct FileScan {
     truncated_lines: u32,
     hit_file_cap: bool,
+    malformed: bool,
 }
 
 fn parse_jsonl_file(
-    path: &Path,
+    file: File,
     bytes_budget: &mut u64,
     codex: &mut ProductAcc,
     claude: &mut ProductAcc,
 ) -> Result<FileScan> {
-    let mut file = File::open(path).map_err(|_| Error::LocalIo)?;
-    let mut buf = [0_u8; 4096];
+    let limit = (*bytes_budget).min(MAX_FILE_BYTES);
+    // Bound the underlying reads as well as the longest line allocation.
+    let mut reader = BufReader::new((&file).take(limit));
     let mut line = Vec::new();
-    let mut file_consumed = 0_u64;
-    let mut truncated_lines = 0_u32;
-    let mut skipping_line = false;
-    let mut hit_file_cap = false;
+    let mut truncated_lines = 0;
+    let mut malformed = false;
     loop {
-        if *bytes_budget == 0 || file_consumed >= MAX_FILE_BYTES {
-            hit_file_cap = true;
+        line.clear();
+        let n = reader
+            .by_ref()
+            .take(MAX_LINE_BYTES as u64 + 2)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| Error::LocalIo)?;
+        if n == 0 {
             break;
         }
-        let read = file.read(&mut buf).map_err(|_| Error::LocalIo)?;
-        if read == 0 {
-            break;
-        }
-        let allowed = (*bytes_budget)
-            .min(MAX_FILE_BYTES.saturating_sub(file_consumed))
-            .min(read as u64) as usize;
-        if allowed < read {
-            hit_file_cap = true;
-        }
-        *bytes_budget = bytes_budget.saturating_sub(allowed as u64);
-        file_consumed = file_consumed.saturating_add(allowed as u64);
-        for &byte in &buf[..allowed] {
-            if skipping_line {
-                if byte == b'\n' {
-                    skipping_line = false;
-                    line.clear();
-                }
-                continue;
-            }
-            if byte == b'\n' {
-                ingest_bytes(&line, codex, claude);
-                line.clear();
-                continue;
-            }
-            if line.len() >= MAX_LINE_BYTES {
+        if let Some(payload) = line.strip_suffix(b"\n") {
+            let payload = payload.strip_suffix(b"\r").unwrap_or(payload);
+            if payload.len() > MAX_LINE_BYTES {
                 truncated_lines += 1;
-                skipping_line = true;
-                line.clear();
-                continue;
+            } else {
+                malformed |= !ingest_bytes(payload, codex, claude);
             }
-            line.push(byte);
-        }
-        if hit_file_cap {
+        } else if n > MAX_LINE_BYTES {
+            truncated_lines += 1;
+            reader.skip_until(b'\n').map_err(|_| Error::LocalIo)?;
+        } else {
+            // A JSON prefix can parse even if bytes after the cap invalidate it.
             break;
         }
     }
-    if !skipping_line && !line.is_empty() {
-        ingest_bytes(&line, codex, claude);
+    let consumed = limit - reader.into_inner().limit();
+    *bytes_budget -= consumed;
+    let hit_file_cap =
+        consumed == limit && file.metadata().map_err(|_| Error::LocalIo)?.len() > consumed;
+    if !line.is_empty() && !hit_file_cap {
+        malformed |= !ingest_bytes(&line, codex, claude);
     }
     Ok(FileScan {
         truncated_lines,
         hit_file_cap,
+        malformed,
     })
 }
 
-fn ingest_bytes(line: &[u8], codex: &mut ProductAcc, claude: &mut ProductAcc) {
+// Only a decoding failure makes the scan partial. Providers also emit valid
+// records unrelated to usage, and a later line may still carry a usable total.
+fn ingest_bytes(line: &[u8], codex: &mut ProductAcc, claude: &mut ProductAcc) -> bool {
     let Ok(text) = std::str::from_utf8(line) else {
-        return;
+        return false;
     };
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return;
+    let text = text.trim();
+    if text.is_empty() {
+        return true;
     }
-    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-        return;
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return false;
     };
-    ingest_line(&value, codex, claude);
-}
-
-fn ingest_line(value: &Value, codex: &mut ProductAcc, claude: &mut ProductAcc) {
-    if ingest_codex(value, codex) {
-        return;
+    if !ingest_codex(&value, codex) {
+        ingest_claude(&value, claude);
     }
-    let _ = ingest_claude(value, claude);
+    true
 }
 
 fn ingest_codex(value: &Value, acc: &mut ProductAcc) -> bool {
@@ -345,7 +369,7 @@ fn ingest_codex(value: &Value, acc: &mut ProductAcc) -> bool {
     true
 }
 
-fn ingest_claude(value: &Value, acc: &mut ProductAcc) -> bool {
+fn ingest_claude(value: &Value, acc: &mut ProductAcc) {
     let type_name = value.get("type").and_then(Value::as_str).unwrap_or("");
     let observed_at = parse_time(value.get("timestamp")).or_else(|| parse_time(value.get("ts")));
     if type_name == "assistant"
@@ -356,13 +380,13 @@ fn ingest_claude(value: &Value, acc: &mut ProductAcc) -> bool {
         if let Some(id) = claude_message_id(value)
             && !acc.note_message_id(id)
         {
-            return true;
+            return;
         }
         match claude_tokens(usage) {
             TokenSum::Complete(tokens) => acc.add_tokens(Some(tokens), observed_at),
             TokenSum::Incomplete => acc.mark_tokens_incomplete(),
         }
-        return true;
+        return;
     }
     if type_name == "rate_limit_event"
         || value.get("subtype").and_then(Value::as_str) == Some("rate_limit_event")
@@ -377,9 +401,7 @@ fn ingest_claude(value: &Value, acc: &mut ProductAcc) -> bool {
             observed_at,
             "claude-rate_limit_event",
         ));
-        return true;
     }
-    false
 }
 
 fn token_total(value: Option<&Value>) -> Option<u64> {
@@ -491,6 +513,8 @@ struct ProductAcc {
     file_last_fallback: Option<u64>,
     observed_at: Option<i64>,
     quota: Option<QuotaSnapshot>,
+    file_quota: Option<QuotaSnapshot>,
+    single_file_tail: Option<QuotaSnapshot>,
     message_ids: HashSet<String>,
     saw_event: bool,
     /// A token total was present, including an explicit 0.
@@ -509,6 +533,8 @@ impl ProductAcc {
             file_last_fallback: None,
             observed_at: None,
             quota: None,
+            file_quota: None,
+            single_file_tail: None,
             message_ids: HashSet::new(),
             saw_event: false,
             saw_token_measurement: false,
@@ -565,21 +591,32 @@ impl ProductAcc {
         }
         self.file_total = None;
         self.file_last_fallback = None;
+        // Files are newest first. Keep the first on ties, including two unknown dates.
+        if let Some(snapshot) = self.file_quota.take()
+            && self
+                .quota
+                .as_ref()
+                .is_none_or(|old| snapshot.observed_at_unix_ms > old.observed_at_unix_ms)
+        {
+            self.quota = Some(snapshot);
+        }
     }
 
     fn set_quota(&mut self, quota: Option<QuotaSnapshot>) {
-        let Some(quota) = quota else {
-            return;
-        };
+        let Some(quota) = quota else { return };
         self.saw_event = true;
-        let newer = match (&self.quota, quota.observed_at_unix_ms) {
-            (None, _) => true,
-            (_, None) => true,
-            (Some(old), Some(at)) => at >= old.observed_at_unix_ms.unwrap_or(i64::MIN),
-        };
-        if newer {
-            self.touch_time(quota.observed_at_unix_ms);
-            self.quota = Some(quota);
+        self.touch_time(quota.observed_at_unix_ms);
+        // 只有一份檔案提供快照時，仍可採用最後一筆無時間的更新。
+        // 一旦要跨檔比較，就用各檔最新的有時間快照。
+        self.single_file_tail = None;
+        if self
+            .file_quota
+            .as_ref()
+            .is_none_or(|old| quota.observed_at_unix_ms >= old.observed_at_unix_ms)
+        {
+            self.file_quota = Some(quota);
+        } else if self.quota.is_none() && quota.observed_at_unix_ms.is_none() {
+            self.single_file_tail = Some(quota);
         }
     }
 
@@ -598,7 +635,7 @@ impl ProductAcc {
                 Measured::Unknown
             },
             remaining_tokens: Measured::Unknown,
-            quota: match self.quota {
+            quota: match self.single_file_tail.or(self.quota) {
                 Some(snapshot) => Measured::Observed(snapshot),
                 None => Measured::Unknown,
             },
@@ -869,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_lines_are_skipped_and_empty_dir_is_unknown() {
+    fn malformed_lines_leave_usage_unknown_and_the_scan_partial() {
         let dir = scratch();
         write(&dir, "broken.jsonl", "not-json\n{]\n");
         let report = read_sessions(LocalReadRequest {
@@ -878,6 +915,25 @@ mod tests {
         });
         assert_eq!(report.files_read, 1);
         assert!(report.products.is_empty());
+        assert!(!report.scan_complete);
+        assert_eq!(report.truncated_lines, 0);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn damaged_lines_preserve_valid_events_and_blank_lines_are_harmless() {
+        let dir = scratch();
+        let valid = format!("  \n{{}}\n{}\n", codex_event(17, 1, "12"));
+        for tail in [b"".as_slice(), b"{", b"\xff\n", b"bad\n{}"] {
+            fs::write(dir.join("mixed.jsonl"), [valid.as_bytes(), tail].concat()).unwrap();
+            let report = read_configured_root(&dir).unwrap();
+            assert_eq!(report.scan_complete, tail.is_empty());
+            assert_eq!(report.truncated_lines, 0);
+            assert_eq!(
+                report.products[0].observed_tokens,
+                Measured::Observed(UsageAmount::new(17))
+            );
+        }
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -942,6 +998,54 @@ mod tests {
     }
 
     #[test]
+    fn undated_quota_only_fills_a_gap_and_does_not_replace_a_dated_snapshot() {
+        let dir = scratch();
+        let dated = codex_event(10, 1, "12");
+        let undated = r#"{"type":"token_count","rate_limits":{"primary":{"used_percent":90}}}"#;
+        for (first, second) in [(&dated[..], undated), (undated, &dated[..])] {
+            write(&dir, "one.jsonl", first);
+            write(&dir, "two.jsonl", second);
+            let report = read_configured_root(&dir).unwrap();
+            let Measured::Observed(quota) = &report.products[0].quota else {
+                panic!("missing snapshot")
+            };
+            assert_eq!(quota.used_percent, 12.0);
+            assert!(quota.observed_at_unix_ms.is_some());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trailing_undated_quota_keeps_the_newest_dated_snapshot_in_both_file_orders() {
+        let dir = scratch();
+        let mixed = concat!(
+            r#"{"type":"token_count","timestamp":"2026-12-22T00:00:00Z","rate_limits":{"primary":{"used_percent":12}}}"#,
+            "\n",
+            r#"{"type":"token_count","rate_limits":{"primary":{"used_percent":90}}}"#,
+        );
+        let older = r#"{"type":"token_count","timestamp":"2026-12-21T00:00:00Z","rate_limits":{"primary":{"used_percent":70}}}"#;
+        let snapshots = [(mixed, older), (older, mixed)].map(|(first, second)| {
+            write(&dir, "first.jsonl", first);
+            write(&dir, "second.jsonl", second);
+            File::options()
+                .write(true)
+                .open(dir.join("second.jsonl"))
+                .unwrap()
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+                .unwrap();
+            let report = read_configured_root(&dir).unwrap();
+            assert_eq!(report.files_read, 2);
+            let Measured::Observed(quota) = &report.products[0].quota else {
+                panic!("沒有額度快照")
+            };
+            (quota.used_percent, quota.observed_at_unix_ms)
+        });
+        fs::remove_dir_all(dir).unwrap();
+        let newest = chrono::DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z").unwrap();
+        assert_eq!(snapshots, [(12.0, Some(newest.timestamp_millis())); 2]);
+    }
+
+    #[test]
     fn newer_quota_snapshot_wins_over_later_older_file() {
         let dir = scratch();
         write(
@@ -969,6 +1073,183 @@ mod tests {
     }
 
     #[test]
+    fn exact_budget_is_complete_but_a_valid_prefix_of_a_cut_line_is_not_an_event() {
+        let dir = scratch();
+        let path = dir.join("bounded.jsonl");
+        let event = codex_event(17, 1, "12");
+        for (suffix, partial) in [("", false), ("broken", true)] {
+            fs::write(&path, format!("{event}{suffix}")).unwrap();
+            let mut codex = ProductAcc::new(ProductId::Codex, "test");
+            let mut claude = ProductAcc::new(ProductId::Claude, "test");
+            let mut budget = event.len() as u64;
+            let (file, _) = open_jsonl_file(&path).unwrap();
+            let scan = parse_jsonl_file(file, &mut budget, &mut codex, &mut claude).unwrap();
+            assert_eq!(budget, 0);
+            assert_eq!(scan.hit_file_cap, partial);
+            assert_eq!(codex.finish().is_none(), partial);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn line_limit_excludes_lf_and_crlf_and_keeps_the_next_event() {
+        let dir = scratch();
+        let event = codex_event(17, 1, "12");
+        for ending in ["\n", "\r\n"] {
+            for extra in [0, 1] {
+                let padding = " ".repeat(MAX_LINE_BYTES + extra - event.len());
+                write(
+                    &dir,
+                    "lines.jsonl",
+                    &format!("{event}{padding}{ending}{CLAUDE_ASSISTANT}\n"),
+                );
+                let report = read_configured_root(&dir).unwrap();
+                assert_eq!(report.truncated_lines, extra as u32, "{ending:?}");
+                assert_eq!(report.scan_complete, extra == 0);
+                let products: Vec<_> = report.products.iter().map(|row| row.product).collect();
+                if extra == 0 {
+                    assert_eq!(products, [ProductId::Codex, ProductId::Claude]);
+                } else {
+                    assert_eq!(products, [ProductId::Claude]);
+                }
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_overlong_lines_are_discarded_and_reading_resumes_after_newline() {
+        let dir = scratch();
+        let first = codex_event(5, 5, "25");
+        let exact = format!("{first}{}", " ".repeat(MAX_LINE_BYTES - first.len()));
+        write(
+            &dir,
+            "lines.jsonl",
+            &format!("{exact}\n{exact} \n{CLAUDE_ASSISTANT}"),
+        );
+        let report = read_configured_root(&dir).unwrap();
+        assert_eq!(report.truncated_lines, 1);
+        assert!(!report.scan_complete);
+        assert_eq!(report.products.len(), 2);
+        assert_eq!(
+            report.products[0].observed_tokens,
+            Measured::Observed(UsageAmount::new(5))
+        );
+        assert_eq!(
+            report.products[1].observed_tokens,
+            Measured::Observed(UsageAmount::new(20))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn newest_sessions_win_even_within_a_single_second() {
+        let dir = scratch();
+        for i in 0..=MAX_JSONL_FILES {
+            let file = dir.join(format!("{i:03}.jsonl"));
+            fs::write(&file, codex_event(i as u64, 1, "5")).unwrap();
+            File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(
+                    UNIX_EPOCH
+                        + std::time::Duration::from_millis(1_700_000_000_000 + i as u64 * 10),
+                )
+                .unwrap();
+        }
+        let report = read_configured_root(&dir).unwrap();
+        assert_eq!(report.files_found, 65);
+        assert_eq!(report.files_capped, 1);
+        assert_eq!(report.files_read, 64);
+        assert!(!report.scan_complete);
+        assert_eq!(
+            report.products[0].observed_tokens,
+            Measured::Observed(UsageAmount::new((1..=64).sum()))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reparse_point_is_rejected_even_with_other_file_attributes() {
+        assert!(!is_reparse_point(0x20));
+        assert!(is_reparse_point(0x420));
+    }
+
+    #[cfg(unix)]
+    fn accepted_session_path(dir: &Path) -> PathBuf {
+        write(dir, "accepted.jsonl", "");
+        let mut files = BinaryHeap::new();
+        collect_jsonl(dir, 0, &mut files, &mut WalkSkips::default()).unwrap();
+        let path = files.pop().unwrap().path;
+        assert!(fs::symlink_metadata(&path).unwrap().is_file());
+        fs::remove_file(&path).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn read_replacement(path: &Path) -> Result<()> {
+        let mut codex = ProductAcc::new(ProductId::Codex, "test");
+        let mut claude = ProductAcc::new(ProductId::Claude, "test");
+        let mut budget = MAX_TOTAL_BYTES;
+        let result = open_jsonl_file(path)
+            .and_then(|(file, _)| parse_jsonl_file(file, &mut budget, &mut codex, &mut claude));
+        assert!(codex.finish().is_none());
+        assert!(claude.finish().is_none());
+        assert_eq!(budget, MAX_TOTAL_BYTES);
+        result.map(|_| ())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepted_session_replaced_by_fifo_fails_without_a_writer() {
+        let dir = scratch();
+        let path = accepted_session_path(&dir);
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (send, recv) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || send.send(read_replacement(&path)).unwrap());
+        let result = recv.recv_timeout(std::time::Duration::from_secs(3));
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result.unwrap(), Err(Error::LocalIo));
+        reader.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepted_session_replaced_by_symlink_does_not_read_target_events() {
+        let dir = scratch();
+        let path = accepted_session_path(&dir);
+        write(&dir, "auth.json", &codex_event(77, 1, "4"));
+        std::os::unix::fs::symlink(dir.join("auth.json"), &path).unwrap();
+        let result = read_replacement(&path);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result, Err(Error::LocalIo));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_named_like_a_session_is_never_a_read_candidate() {
+        let dir = scratch();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(dir.join("pipe.jsonl"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut files = Default::default();
+        collect_jsonl(&dir, 0, &mut files, &mut WalkSkips::default()).unwrap();
+        assert!(files.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn oversized_file_is_partial_not_a_total() {
         let dir = scratch();
         write(&dir, "ok.jsonl", &format!("{}\n", codex_event(7, 7, "4")));
@@ -979,6 +1260,7 @@ mod tests {
             root: Some(&dir),
         });
         assert!(!report.scan_complete);
+        assert_eq!(report.files_read, 1);
         assert!(report.files_skipped_large >= 1);
         assert_eq!(
             report.products[0].observed_tokens,

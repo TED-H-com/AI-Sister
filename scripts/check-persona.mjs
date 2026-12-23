@@ -21,7 +21,7 @@ import { readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
-import { domOf, fakeDocument, fakeEl, loader, read, watchNonsense } from "./fake-dom.mjs";
+import { domOf, fakeDocument, fakeEl, loader, read, tagFor, watchNonsense } from "./fake-dom.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const UI = join(ROOT, "apps/desktop/ui");
@@ -825,7 +825,7 @@ console.log("⓪ 純瀏覽器明列的 state 才是截圖 fixture；產品冷啟
 
 console.log("① Avatar 是 native button；冷啟動與輪詢都不會替使用者點它");
 {
-  const tag = HTML.replace(/<!--[\s\S]*?-->/gu, "").match(/<button[^>]*data-avatar[^>]*>/u)?.[0] ?? "";
+  const tag = tagFor(HTML, "[data-avatar]") ?? "";
   check("HTML 用 button", tag.startsWith("<button"), tag);
   check("button 明列 type=button", /\stype="button"/u.test(tag), tag);
   check("台詞格開場是 hidden", /<p[^>]*data-persona-line[^>]*hidden/u.test(HTML));

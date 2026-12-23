@@ -718,7 +718,7 @@ pub fn tail_lines(text: &str, max_lines: usize, max_chars_per_line: usize) -> (V
 /// 畫面量到的一則觀測。
 ///
 /// **中文標籤不在這裡。** 每一格叫什麼、算不算「照你要的」，全由
-/// [`Notebook::items`] 這一邊決定；畫面只送得出數字、旗標和一個 `lineId`。
+/// `Notebook::items` 這一邊決定；畫面只送得出數字、旗標和一個 `lineId`。
 /// 這樣「機制那一節沒有畫面上的字」就不是一條要人記得的紀律，是型別——
 /// 唯一的自由文字欄位是 [`Note::Answered`] 的句子，而那一節在線的下面。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]

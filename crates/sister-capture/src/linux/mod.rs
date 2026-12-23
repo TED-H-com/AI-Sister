@@ -3,8 +3,8 @@
 //! `DISPLAY` 能連上只證明有一個 X server 願意跟這個 process 說話；它不證明
 //! 那是目前登入者的本機 system session，也不證明 session 沒鎖住。這裡因此把
 //! transport 與 exact-process session 驗證綁在同一次 preflight：先建立一次
-//! [`RustConnection`]，把**同一條連線**交給 verifier 看，再把那條連線本身搬進
-//! private、不可 Clone 的 [`X11Ready`]。不會在核准後重連，避免檢查 A、使用 B。
+//! `RustConnection`，把**同一條連線**交給 verifier 看，再把那條連線本身搬進
+//! private、不可 Clone 的 `X11Ready`。不會在核准後重連，避免檢查 A、使用 B。
 //!
 //! Production 以目前 process ID 問 logind，確認 active、local、X11 與 exact
 //! display，再沿用 verifier 看過的同一條 X11 connection。AT-SPI 只讀前景程式的
@@ -596,7 +596,7 @@ impl Capabilities {
 /// 沒問題。中間那兩種以前在 `sister doctor` 上長得一模一樣（都印「沒有量到：
 /// linux 目前沒有可用的探測結果」），而它們一個要 `apt install tesseract-ocr`、
 /// 一個要 `apt install tesseract-ocr-chi-tra`。`sister record` 兩種都會整個拒絕
-/// 啟動（[`TesseractOcr::new`] 的兩種 `Err`）——體檢報告答不出「她讀不讀得到你的
+/// 啟動（`TesseractOcr::new` 的兩種 `Err`）——體檢報告答不出「她讀不讀得到你的
 /// 螢幕」，正是那一頁存在的理由。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OcrReadiness {
@@ -694,7 +694,7 @@ impl OcrReadiness {
 /// `window_title` 這兩個字串（見 `PrivacyConfig::check`），所以「規則有幾條」
 /// 和「規則會不會生效」是兩件事。doctor 以前在這個平台上一句都沒量過，卻印著
 /// 「本平台讀不到視窗標題，這些規則目前不生效」——而 production recorder 從
-/// alpha.125 起就在讀（見 [`foreground`]）。那是一句關於隱私的假話。
+/// alpha.125 起就在讀（見 `foreground`）。那是一句關於隱私的假話。
 ///
 /// 這一支只做 preflight 加兩個 X11 property 讀取：不開 AT-SPI、不叫 Tesseract、
 /// 不抓畫面、不寫任何檔案，也因此**不能**拿來繞過錄製那條 privacy gate。

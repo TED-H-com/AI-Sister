@@ -78,7 +78,7 @@ impl ActionKind {
 
 /// 授權書允許碰的 app。
 ///
-/// **這一維約束的是證據，不是作業系統。** [`StepRequest::app`] 這個欄位
+/// **這一維約束的是證據，不是作業系統。** `StepRequest::app` 這個欄位
 /// 型別上仍然是「呼叫端填進來的字」——這個 crate 管不到它從哪裡來。
 /// 差別在呼叫端：alpha.70 起唯一的生產者（`sister do`）是從承諾卡的
 /// `evidence_json` 一路回查到 `text_chunks.app_id` 算出來的，而算不出唯一
@@ -351,7 +351,7 @@ impl Grant {
     /// 公開 caller 不可能先拿到 [`GrantPermit`] 再忘記檢查 URL 來源。
     ///
     /// 順序也是契約：先跑 `covers` 的 task/app/action/expiry，再碰來源查詢。
-    /// step limit 由 [`Run::may_start_step`] 先守；這裡不假裝自己檢查過。否則根本
+    /// step limit 由 [`SemiActionRun::may_start_step`] 先守；這裡不假裝自己檢查過。否則根本
     /// 不在授權範圍內的一步會叫使用者去改網址政策，改完仍然過不了。
     pub fn authorize_unattended<E>(
         &self,

@@ -10,6 +10,7 @@ import pathlib
 import re
 import shutil
 import tomllib
+from html.parser import HTMLParser
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -26,8 +27,7 @@ TOKENS = {
     "__WINDOWS_DOWNLOAD_URL__",
     "__LINUX_DOWNLOAD_URL__",
 }
-# 頁面裡的 href／src。有 scheme 的（https:、mailto:）和 // 開頭的不是這個網站的檔案。
-REFERENCE = re.compile(r'(?<![\w-])(?:href|src)="([^"]*)"')
+# 有 scheme 的（https:、mailto:）和 // 開頭的不是這個網站的檔案。
 EXTERNAL = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//)", re.IGNORECASE)
 
 
@@ -58,25 +58,50 @@ def check_source_allowlist(source: pathlib.Path) -> None:
         )
 
 
-def check_references(destination: pathlib.Path, page: str, html: str) -> None:
-    """頁面指向的本機檔案都要在 output 裡，#錨點都要是同一頁的 id。"""
+class PageReferences(HTMLParser):
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.references: list[tuple[str, str]] = []
+        self.ids: set[str] = set()
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        for name, value in attrs:
+            if name in ("href", "src"):
+                self.references.append((name, value or ""))
+            elif name == "id" and value:
+                self.ids.add(value)
+
+
+def check_references(destination: pathlib.Path, page: str, pages: dict[str, str]) -> None:
+    """本機檔案必須在 output 裡，HTML 錨點必須出現在目標頁。"""
     root = destination.resolve()
     base = (root / page).parent
-    ids = set(re.findall(r'(?<![\w-])id="([^"]+)"', html))
-    for target in REFERENCE.findall(html):
+    parsed = {page: PageReferences(pages[page])}
+    for attribute, target in parsed[page].references:
+        if not target.strip():
+            raise ValueError(f"website {page} 有一個 {attribute} 是空的")
         if EXTERNAL.match(target):
             continue
         path, _, fragment = target.partition("#")
         path = path.partition("?")[0]
-        if not path:
-            if fragment not in ids:
-                raise ValueError(f"website {page} 的 #{fragment} 在同一頁找不到 id")
-            continue
-        resolved = (base / path).resolve()
+        resolved = (base / path).resolve() if path else root / page
         if path.endswith("/") or resolved.is_dir():
             resolved = resolved / "index.html"
         if root not in resolved.parents or not resolved.is_file():
             raise ValueError(f"website {page} 指向 output 裡沒有的檔案：{target}")
+
+        name = resolved.relative_to(root).as_posix()
+        if not fragment or name not in pages:
+            continue
+        if name not in parsed:
+            parsed[name] = PageReferences(pages[name])
+        if fragment not in parsed[name].ids:
+            if name == page:
+                raise ValueError(f"website {page} 的 #{fragment} 在同一頁找不到 id")
+            raise ValueError(f"website {page} 找不到 {name}#{fragment}")
+
 
 
 def build(destination: pathlib.Path, source: pathlib.Path = SOURCE) -> None:
@@ -153,8 +178,8 @@ def build(destination: pathlib.Path, source: pathlib.Path = SOURCE) -> None:
 
     shutil.copy2(PERSONAS / "manifest.json", asset_root / "manifest.json")
     shutil.copy2(PERSONAS / "NOTICE.md", asset_root / "NOTICE.md")
-    for page, rendered in pages.items():
-        check_references(destination, page, rendered)
+    for page in pages:
+        check_references(destination, page, pages)
     print(
         f"✓ Website：{tag} / {len(pages)} pages / 17 personas / {total_bytes:,} image bytes"
     )

@@ -203,6 +203,8 @@ impl CurrentGuess {
 /// 已送出 stdin 的 interpreter/reviewer 會讓 `stop-all` 等到這個 120 秒 timeout，
 /// 再完成本機 outbound audit 才能回成功；這不是取消或撤回 provider 已收走的 request。
 pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(120);
+/// 取消在提示交給 CLI 之前就生效時的結局。這一趟一個字都沒有寫進 stdin。
+pub const CANCELLED_BEFORE_PROMPT: &str = "CLI invocation 在提示送出前已取消；沒有寫入任何字";
 /// 整份 prompt 的位元組上限。超過就截斷，並在外送紀錄記 `truncated`。
 pub const MAX_PROMPT_BYTES: usize = 24 * 1024;
 /// OCR 摘錄最多帶幾段。不是設定項：超過就截，說得出來。
@@ -460,15 +462,24 @@ pub fn configure_managed_process(_command: &mut Command, _visible_console: bool)
 #[cfg(unix)]
 pub struct ManagedProcessTree {
     process_group: i32,
+    /// 這次 invocation 自己開的匿名管線。另開 session 的 descendant 不在 process
+    /// group 裡，只剩「它還握著這幾條管線」認得出來。
+    #[cfg(target_os = "linux")]
+    pipes: detached_pipe_holders::Invocation,
 }
 
 #[cfg(unix)]
 impl ManagedProcessTree {
+    /// 要在取走 `child.stdin`／`stdout`／`stderr` 之前呼叫，管線才認得到。
     pub fn attach(child: &Child) -> std::io::Result<Self> {
         let process_group = i32::try_from(child.id()).map_err(|_| {
             std::io::Error::other("provider child pid 超過可管理的 process-group 範圍")
         })?;
-        Ok(Self { process_group })
+        Ok(Self {
+            process_group,
+            #[cfg(target_os = "linux")]
+            pipes: detached_pipe_holders::identities(child),
+        })
     }
 
     pub fn terminate(&self, child: &mut Child) {
@@ -478,10 +489,197 @@ impl ManagedProcessTree {
             libc::kill(-self.process_group, libc::SIGKILL);
         }
         let _ = child.kill();
+        // `setsid()` 之後的 descendant 收不到上面那個訊號，卻可能還握著提示管線的
+        // 讀端。全停與取消回報完成之前，這些行程也要收掉。
+        #[cfg(target_os = "linux")]
+        detached_pipe_holders::kill(&self.pipes);
     }
 
     pub fn resume(&self, _child: &Child) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+/// 收掉離開了 process group、卻還握著這次 invocation 管線的行程。
+///
+/// 只認匿名管線（`pipe:[inode]`）：tty、檔案與 `/dev/null` 是許多不相干行程共用的
+/// 東西，不能當成「這次 invocation 的行程」的判準。關掉全部三條管線再離開的
+/// descendant 已經摸不到這次的提示與回覆，這裡不追。
+///
+/// pipefs 的 inode 編號取自一個要配滿 2^32 次才會繞回來的計數器，所以這次開的
+/// 管線關掉之後、掃描之前，同一個編號不會落到別條管線上。
+///
+/// 讀不到的 `/proc/<pid>/fd`（別的使用者、換過 uid 的行程）當成沒握著；那種行程
+/// 收不掉，回覆 reader 的等待上界仍然會讓這一趟結束，並回報管線沒有關閉。
+///
+/// 握著管線還不夠：比 direct child 更早啟動的行程不可能是它生出來的，
+/// 即使後來從 `/proc/<pid>/fd` 或別人遞過來的 fd 開到同一條管線，也不收。
+///
+/// 認得的只有本行程開給 direct child 的這三條。bridge 把提示轉交給 provider 用的
+/// stdin 是它自己另開的一條：離開 process group、把 stdout 與 stderr 都換掉、只留
+/// 那條 stdin 的 descendant，這裡認不出來，不收；還沒被讀走的提示它仍讀得到。
+#[cfg(target_os = "linux")]
+mod detached_pipe_holders {
+    use std::os::fd::AsRawFd;
+    use std::path::{Path, PathBuf};
+    use std::process::Child;
+    use std::time::{Duration, Instant};
+
+    /// 這次 invocation 的管線，以及 direct child 的啟動時刻。
+    pub(super) struct Invocation {
+        pipes: Vec<PathBuf>,
+        child_started: Option<StartTime>,
+    }
+
+    /// `/proc/<pid>/stat` 的 starttime：開機以來的 clock tick。
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) struct StartTime(u64);
+
+    pub(super) fn identities(child: &Child) -> Invocation {
+        let pipes = [
+            child.stdin.as_ref().map(AsRawFd::as_raw_fd),
+            child.stdout.as_ref().map(AsRawFd::as_raw_fd),
+            child.stderr.as_ref().map(AsRawFd::as_raw_fd),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|fd| std::fs::read_link(format!("/proc/self/fd/{fd}")).ok())
+        .filter(|target| is_anonymous_pipe(target))
+        .collect();
+        Invocation {
+            pipes,
+            child_started: i32::try_from(child.id()).ok().and_then(started_at),
+        }
+    }
+
+    fn is_anonymous_pipe(target: &Path) -> bool {
+        target.as_os_str().as_encoded_bytes().starts_with(b"pipe:[")
+    }
+
+    /// 被 SIGKILL 的行程要一點時間才真的放掉 fd，所以掃到沒有人握著為止；
+    /// 上界到了就交回去，不讓收不掉的行程把取消或全停卡住。
+    pub(super) fn kill(invocation: &Invocation) {
+        if invocation.pipes.is_empty() {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(150);
+        loop {
+            let holders = holders(invocation);
+            if holders.is_empty() {
+                return;
+            }
+            for pid in holders {
+                kill_holder(pid, invocation);
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn holders(invocation: &Invocation) -> Vec<i32> {
+        let Ok(me) = i32::try_from(std::process::id()) else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|&pid| pid != me && is_of(pid, invocation, me))
+            .collect()
+    }
+
+    /// 握著這次的管線，而且有可能是 direct child 生出來的。
+    fn is_of(pid: i32, invocation: &Invocation, me: i32) -> bool {
+        if !holds_any(pid, &invocation.pipes) {
+            return false;
+        }
+        let Some((parent, started)) = stat_of(pid) else {
+            return false;
+        };
+        // 我們自己的 direct child 不在這裡收。這次的 direct child 已經由 handle
+        // 收掉；其他 direct child 可能是別的執行緒正在 spawn、還沒 exec 的那一瞬間，
+        // 它身上暫時帶著整份 fd table 的副本，不是這次 invocation 的行程。
+        parent != me && could_descend(Some(started), invocation.child_started)
+    }
+
+    /// 比 direct child 更早啟動的行程不是它生出來的。任何一邊的啟動時刻讀不到
+    /// 就不收：認不出來的行程留著，回覆 reader 的等待上界仍會讓這一趟結束。
+    pub(super) fn could_descend(candidate: Option<StartTime>, child: Option<StartTime>) -> bool {
+        matches!((candidate, child), (Some(candidate), Some(child)) if candidate >= child)
+    }
+
+    fn holds_any(pid: i32, pipes: &[PathBuf]) -> bool {
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            return false;
+        };
+        fds.flatten()
+            .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| pipes.contains(&target)))
+    }
+
+    pub(super) fn started_at(pid: i32) -> Option<StartTime> {
+        stat_of(pid).map(|(_, started)| started)
+    }
+
+    fn stat_of(pid: i32) -> Option<(i32, StartTime)> {
+        parse_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)
+    }
+
+    /// `/proc/<pid>/stat` 是 `pid (comm) state ppid …`；comm 可以含空白與括號，
+    /// 所以從最後一個 `)` 之後切。回傳 ppid 與 starttime（整行的第 4 與第 22 欄）。
+    ///
+    /// 整行按位元組讀：comm 是執行檔名的前 15 個位元組，中文檔名會被切在一個字的
+    /// 中間，那一行就不是合法的 UTF-8。`)` 之後只有數字與空白。
+    pub(super) fn parse_stat(stat: &[u8]) -> Option<(i32, StartTime)> {
+        let after_comm = &stat[stat.iter().rposition(|&byte| byte == b')')? + 1..];
+        let mut after_comm = std::str::from_utf8(after_comm)
+            .ok()?
+            .split_ascii_whitespace();
+        let parent = after_comm.nth(1)?.parse().ok()?;
+        let started = after_comm.nth(17)?.parse().ok()?;
+        Some((parent, StartTime(started)))
+    }
+
+    fn kill_holder(pid: i32, invocation: &Invocation) {
+        let Ok(me) = i32::try_from(std::process::id()) else {
+            return;
+        };
+        // pidfd 釘住的是那一支行程本人。掃描之後 pid 若被回收給別的行程，下面的
+        // 重驗會落空，訊號不會送到不相干的行程身上。
+        // SAFETY: plain syscall with integer arguments; the result is checked.
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if pidfd < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS)
+                && is_of(pid, invocation, me)
+            {
+                // 沒有 pidfd 的舊核心：重驗之後直接送。
+                // SAFETY: signalling a pid has no memory-safety preconditions.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            return;
+        }
+        let pidfd = pidfd as libc::c_int;
+        if is_of(pid, invocation, me) {
+            // SAFETY: `pidfd` is a live descriptor we own; a null siginfo is allowed.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd,
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                );
+            }
+        }
+        // SAFETY: closing the descriptor opened above exactly once.
+        unsafe {
+            libc::close(pidfd);
+        }
     }
 }
 
@@ -599,6 +797,37 @@ impl ManagedProcessTree {
 
     pub fn resume(&self, _child: &Child) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+/// direct child 和它的行程範圍。
+///
+/// supervision 不論從哪一條路離開（提早 return、執行緒開不起來、panic 展開），沒有
+/// 明確收過的行程樹都在這裡終止並回收。Unix 的 process group 沒有 destructor 會替
+/// 我們做這件事，而 activity guard 在同一刻就放掉了：少了這一層，全停會在 provider
+/// 還活著的時候回報完成。
+struct SupervisedChild {
+    child: Child,
+    tree: ManagedProcessTree,
+    settled: bool,
+}
+
+impl SupervisedChild {
+    /// 終止整個行程範圍並回收 direct child。
+    fn settle(&mut self) -> Option<ExitStatus> {
+        self.tree.terminate(&mut self.child);
+        let status = self.child.wait().ok();
+        self.settled = true;
+        status
+    }
+}
+
+impl Drop for SupervisedChild {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.tree.terminate(&mut self.child);
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -736,21 +965,24 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_managed_process(&mut child_command, false);
-    let mut child = match child_command.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return SpawnOutcome {
-                payload_chars_written: 0,
-                duration_ms: started.elapsed().as_millis() as u64,
-                stdout: String::new(),
-                stderr: String::new(),
-                timed_out: false,
-                spawn_error: Some(format!("叫不起 `{command}`：{e}")),
-                exit_code: None,
-                process_start: ProcessStart::NeverStarted,
-            };
-        }
-    };
+    let _active_until_child_settles = not_stopped;
+    let prepared = crate::provider_cli::PrivateWorkspace::supervise_bridge(&mut child_command);
+    let (mut child, _bridge_root) =
+        match prepared.and_then(|root| child_command.spawn().map(|child| (child, root))) {
+            Ok(c) => c,
+            Err(e) => {
+                return SpawnOutcome {
+                    payload_chars_written: 0,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: false,
+                    spawn_error: Some(format!("叫不起 `{command}`：{e}")),
+                    exit_code: None,
+                    process_start: ProcessStart::NeverStarted,
+                };
+            }
+        };
     // Test seam at the only dangerous Windows interval. The production
     // callback is empty; the spawned primary thread must already be suspended
     // before this point, and Job attachment below is its only route to resume.
@@ -774,9 +1006,28 @@ where
             };
         }
     };
-    if let Err(error) = process_tree.resume(&child) {
-        process_tree.terminate(&mut child);
-        let exit_code = child.wait().ok().and_then(|status| status.code());
+    let mut supervised = SupervisedChild {
+        child,
+        tree: process_tree,
+        settled: false,
+    };
+    // 起始檢查之後、spawn 與 attach 期間才到的取消，要在提示交出去之前就生效。
+    // Windows 的 primary thread 此刻還是 suspended，provider 一行都還沒跑。
+    if cancellation.is_cancelled() {
+        let exit_code = supervised.settle().and_then(|status| status.code());
+        return SpawnOutcome {
+            payload_chars_written: 0,
+            duration_ms: started.elapsed().as_millis() as u64,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            spawn_error: Some(CANCELLED_BEFORE_PROMPT.into()),
+            exit_code,
+            process_start: ProcessStart::Started,
+        };
+    }
+    if let Err(error) = supervised.tree.resume(&supervised.child) {
+        let exit_code = supervised.settle().and_then(|status| status.code());
         return SpawnOutcome {
             payload_chars_written: 0,
             duration_ms: started.elapsed().as_millis() as u64,
@@ -791,11 +1042,10 @@ where
         };
     }
 
-    let mut stdout_pipe = match child.stdout.take() {
+    let stdout_pipe = match supervised.child.stdout.take() {
         Some(p) => p,
         None => {
-            process_tree.terminate(&mut child);
-            let exit_code = child.wait().ok().and_then(|status| status.code());
+            let exit_code = supervised.settle().and_then(|status| status.code());
             return SpawnOutcome {
                 payload_chars_written: 0,
                 duration_ms: started.elapsed().as_millis() as u64,
@@ -808,43 +1058,64 @@ where
             };
         }
     };
-    let stderr_pipe = child.stderr.take();
-
-    let stdout_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let pipes = CliOutput::start(Some(stdout_pipe), supervised.child.stderr.take());
+    // 回覆收不回來的一趟不必把提示交出去。
+    if pipes.failed.is_some() {
+        let exit_code = supervised.settle().and_then(|status| status.code());
+        let error = pipes.finish().err();
+        return SpawnOutcome {
+            payload_chars_written: 0,
+            duration_ms: started.elapsed().as_millis() as u64,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            spawn_error: error,
+            exit_code,
+            process_start: ProcessStart::Started,
+        };
+    }
 
     // stdin writer 必須與 supervision／stdout drain 並行。同步 write 會讓一支完全
     // 不讀 stdin 的 CLI 在 pipe buffer 填滿後卡死，連 120 秒 timeout 都走不到。
     let (stdin_done_tx, stdin_done_rx) = std::sync::mpsc::channel();
-    let mut stdin_thread = child.stdin.take().map(|mut stdin| {
-        let payload = payload.to_owned();
-        std::thread::spawn(move || {
-            let result = match write_payload(&mut stdin, &payload) {
-                Ok(written) => (written, None),
-                Err((written, error)) => (written, Some(format!("寫入 CLI stdin 失敗：{error}"))),
-            };
-            let _ = stdin_done_tx.send(());
-            result
-        })
-    });
-    let mut stdin_result = stdin_thread
-        .is_none()
-        .then(|| (0, Some("stdin 管線沒開成".to_string())));
+    let mut stdin_thread = None;
+    let mut stdin_result = None;
+    match supervised.child.stdin.take() {
+        None => stdin_result = Some((0, Some("stdin 管線沒開成".to_string()))),
+        Some(mut stdin) => {
+            let payload = payload.to_owned();
+            let stop = pipes.stop.clone();
+            let caller = cancellation.clone();
+            let writer = std::thread::Builder::new()
+                .name("sister-cli-stdin".into())
+                .spawn(move || {
+                    #[cfg(unix)]
+                    if let Err(error) = nonblocking_stdin(&stdin) {
+                        return (0, Some(format!("設定 CLI stdin 失敗：{error}")));
+                    }
+                    // 呼叫端的取消也直接停住寫入，不等 supervision loop 下一輪才轉告。
+                    let stopped = || stop.is_cancelled() || caller.is_cancelled();
+                    let result = match write_payload(&mut stdin, &payload, &stopped) {
+                        Ok(written) => (written, None),
+                        Err((written, error)) => {
+                            (written, Some(format!("寫入 CLI stdin 失敗：{error}")))
+                        }
+                    };
+                    let _ = stdin_done_tx.send(());
+                    result
+                });
+            match writer {
+                Ok(handle) => stdin_thread = Some(handle),
+                Err(error) => {
+                    stdin_result = Some((0, Some(format!("開不了 CLI stdin writer：{error}"))));
+                }
+            }
+        }
+    }
     let mut stop_boundary = Some(stop_boundary);
     if stdin_result.is_some() {
         drop(stop_boundary.take());
     }
-    let _active_until_child_settles = not_stopped;
 
     let mut direct_status: Option<ExitStatus> = None;
     let mut timed_out = false;
@@ -866,15 +1137,17 @@ where
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some((_, Some(error))) = &stdin_result {
-            wait_error = Some(error.clone());
-            break;
-        }
+        // 取消先問：writer 也直接聽這顆取消，它因此停手時回報的是「寫入失敗」，
+        // 那不是這一趟結束的原因。
         if cancellation.is_cancelled() {
             wait_error = Some("CLI invocation 已取消".into());
             break;
         }
-        match child.try_wait() {
+        if let Some((_, Some(error))) = &stdin_result {
+            wait_error = Some(error.clone());
+            break;
+        }
+        match supervised.child.try_wait() {
             Ok(Some(status)) => {
                 direct_status = Some(status);
                 break;
@@ -891,11 +1164,11 @@ where
         }
     }
 
-    // 不論 direct child 是正常退出、寫入失敗或逾時，都終止同一 invocation 留下的
-    // descendants，之後 reader join 才有明確上界。這不會把 provider 已收走的
-    // request 說成取消；它只讓本機 CLI process tree 確實排乾。
-    process_tree.terminate(&mut child);
-    let waited_status = child.wait().ok();
+    // 先停止寫入，再終止整個行程範圍，最後收已經進管線的回覆。Unix 子行程可能另開
+    // session：Linux 會把仍握著這次管線的那些一起收掉，其他 Unix 由 reader 的等待
+    // 上界收尾。全停邊界要保留到 writer 結束。
+    pipes.stop.cancel();
+    let waited_status = supervised.settle();
     if stdin_result.is_none() {
         stdin_result = Some(
             stdin_thread
@@ -911,8 +1184,10 @@ where
         wait_error = late_stdin_error;
     }
 
-    let stdout = String::from_utf8_lossy(&stdout_thread.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_thread.join().unwrap_or_default()).into_owned();
+    let (stdout, stderr) = pipes.finish().unwrap_or_else(|error| {
+        wait_error.get_or_insert(error);
+        (String::new(), String::new())
+    });
     let exit_code = direct_status
         .or(waited_status)
         .and_then(|status| status.code());
@@ -929,16 +1204,177 @@ where
     }
 }
 
-fn write_payload(writer: &mut impl Write, payload: &str) -> Result<usize, (usize, std::io::Error)> {
+/// CLI 回覆與桌面連線測試共用。每條管線最多保留 4 MiB，超過仍排空，
+/// 讓子行程能結束。任何一邊讀取失敗，兩邊都不能拿來判定成功。
+pub struct CliOutput {
+    stop: Cancellation,
+    stdout: Option<std::thread::JoinHandle<Result<String, String>>>,
+    stderr: Option<std::thread::JoinHandle<Result<String, String>>>,
+    /// reader 執行緒開不起來。那條管線沒有人讀，這一趟不能判成功。
+    failed: Option<String>,
+}
+
+impl CliOutput {
+    pub fn start(
+        stdout: Option<std::process::ChildStdout>,
+        stderr: Option<std::process::ChildStderr>,
+    ) -> Self {
+        fn reader(
+            #[cfg(unix)] mut pipe: impl Read + std::os::fd::AsRawFd + Send + 'static,
+            #[cfg(not(unix))] mut pipe: impl Read + Send + 'static,
+            stop: Cancellation,
+        ) -> std::io::Result<std::thread::JoinHandle<Result<String, String>>> {
+            let name = "sister-cli-output".to_owned();
+            std::thread::Builder::new().name(name).spawn(move || {
+                const MAX_BYTES: usize = 4 * 1024 * 1024;
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 8192];
+                let mut oversized = false;
+                #[cfg(unix)]
+                let mut draining = None;
+                loop {
+                    #[cfg(unix)]
+                    {
+                        // One reader owns this pipe. poll wakes for queued data
+                        // or EOF, even when the direct child has already exited.
+                        if stop.is_cancelled()
+                            && draining.get_or_insert_with(Instant::now).elapsed()
+                                >= Duration::from_millis(200)
+                        {
+                            return Err("CLI 結束後回覆管線仍未關閉".to_owned());
+                        }
+                        let mut fd = libc::pollfd {
+                            fd: pipe.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        // SAFETY: one live descriptor and a single writable pollfd.
+                        match unsafe { libc::poll(&mut fd, 1, 50) } {
+                            0 => continue,
+                            -1 if std::io::Error::last_os_error().kind()
+                                == std::io::ErrorKind::Interrupted =>
+                            {
+                                continue;
+                            }
+                            -1 => return Err("等待 CLI 回覆失敗".to_owned()),
+                            _ => {}
+                        }
+                    }
+                    let count = match pipe.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(count) => count,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return Err("讀取 CLI 回覆失敗".to_owned()),
+                    };
+                    if !oversized && bytes.len() + count <= MAX_BYTES {
+                        bytes.extend_from_slice(&buffer[..count]);
+                    } else {
+                        oversized = true;
+                        if stop.is_cancelled() {
+                            break;
+                        }
+                    }
+                }
+                if oversized {
+                    return Err("CLI 回覆超過 4 MiB".to_owned());
+                }
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            })
+        }
+        let stop = Cancellation::default();
+        let mut failed = None;
+        let mut started = |reader: std::io::Result<_>| match reader {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                failed.get_or_insert(format!("開不了 CLI 回覆 reader：{error}"));
+                None
+            }
+        };
+        let stdout = stdout.and_then(|pipe| started(reader(pipe, stop.clone())));
+        let stderr = stderr.and_then(|pipe| started(reader(pipe, stop.clone())));
+        Self {
+            stop,
+            stdout,
+            stderr,
+            failed,
+        }
+    }
+
+    /// 行程樹收掉之後，兩條 reader 合計最多再等這麼久。
+    ///
+    /// Unix 的 reader 自己在 200 ms 後放手，碰不到這條線。這條線是替沒有 `poll`
+    /// 的平台守的：Windows 上 `ReadFile` 收不回來，而管線若還握在 Job 以外的行程
+    /// 手上就永遠不會 EOF。那個行程不屬於這次呼叫，全停不能跟著它等。
+    const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+    /// 呼叫前要先收掉行程樹：這裡不再等還活著的 CLI 把話說完。
+    pub fn finish(self) -> Result<(String, String), String> {
+        self.stop.cancel();
+        let deadline = Instant::now() + Self::CLOSE_GRACE;
+        let join = |thread| match join_until(thread, deadline) {
+            Some(joined) => joined.map_err(|_| "讀取 CLI 回覆中斷".to_owned())?,
+            None => Err("CLI 結束後回覆管線仍未關閉".to_owned()),
+        };
+        let stdout = self.stdout.map(join).transpose();
+        let stderr = self.stderr.map(join).transpose();
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        Ok((stdout?.unwrap_or_default(), stderr?.unwrap_or_default()))
+    }
+}
+
+/// 等一條執行緒到 `deadline` 為止。逾時回 `None`，執行緒留在原地不收：它卡在一個
+/// 叫不回來的系統呼叫裡，等它就是讓呼叫端一起卡住。
+fn join_until<T>(
+    thread: std::thread::JoinHandle<T>,
+    deadline: Instant,
+) -> Option<std::thread::Result<T>> {
+    while !thread.is_finished() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Some(thread.join())
+}
+
+#[cfg(unix)]
+fn nonblocking_stdin(stdin: &std::process::ChildStdin) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = stdin.as_raw_fd();
+    // SAFETY: the writer exclusively owns this open pipe end. Preserve other flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn write_payload(
+    writer: &mut impl Write,
+    payload: &str,
+    stopped: &dyn Fn() -> bool,
+) -> Result<usize, (usize, std::io::Error)> {
     let bytes = payload.as_bytes();
     let mut written = 0;
     while written < bytes.len() {
+        if stopped() {
+            return Err((
+                chars_in_written_prefix(payload, written),
+                std::io::ErrorKind::BrokenPipe.into(),
+            ));
+        }
         match writer.write(&bytes[written..]) {
             Ok(0) => {
                 let chars = chars_in_written_prefix(payload, written);
                 return Err((chars, std::io::ErrorKind::WriteZero.into()));
             }
             Ok(n) => written += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             Err(error) => return Err((chars_in_written_prefix(payload, written), error)),
         }
     }
@@ -2423,6 +2859,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn an_oversized_provider_reply_is_drained_but_never_parsed_as_an_answer() {
+        let mut consent = Consent::default();
+        consent.grant(Sheet::CloudReading, 1);
+        let question = "question";
+        for redirect in ["", ">&2"] {
+            let script =
+                format!("cat >/dev/null; printf '{{}}'; head -c 5000000 /dev/zero {redirect}");
+            let outcome = spawn_cli_with_timeout(
+                consent.cloud_permit().unwrap(),
+                test_not_stopped(),
+                question,
+                "sh",
+                &["-c".into(), script],
+                Duration::from_secs(10),
+            );
+            assert_eq!(outcome.exit_code, Some(0));
+            assert!(!outcome.timed_out);
+            assert!(outcome.spawn_error.is_some());
+            assert!(outcome.stdout.is_empty() && outcome.stderr.is_empty());
+            // 整份提示都寫進去了。`sister watch` 拿這份結局計數時，這一輪是
+            // 「有字寫進去、沒有可用的回覆」，不是「根本沒送出去」。
+            assert_eq!(outcome.payload_chars_written, question.chars().count());
+            let (logged, verdict) = crate::watch::verdict_from_spawn(&outcome);
+            assert_eq!(logged, OutboundOutcome::NoAnswer, "{outcome:?}");
+            assert_eq!(
+                verdict,
+                crate::watch::Verdict::SentWithoutReply {
+                    chars_written: outcome.payload_chars_written,
+                    why: outcome.spawn_error.clone().unwrap(),
+                }
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn timeout_still_runs_when_provider_never_reads_a_pipe_filling_stdin() {
         let mut consent = Consent::default();
         consent.grant(Sheet::CloudReading, 1);
@@ -2447,6 +2919,13 @@ mod tests {
             "stdin writer did not settle after process-tree termination"
         );
         assert!(outcome.payload_chars_written < payload.chars().count());
+        // 這一趟的 writer 是收尾時被叫停的，所以結局也帶著一個寫入錯誤。有字寫進
+        // 管線的話，`sister watch` 仍然要把它記成逾時，不是「根本沒送出去」。
+        if outcome.payload_chars_written > 0 {
+            assert!(outcome.spawn_error.is_some(), "{outcome:?}");
+            let (logged, _) = crate::watch::verdict_from_spawn(&outcome);
+            assert_eq!(logged, OutboundOutcome::Timeout, "{outcome:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -2501,6 +2980,491 @@ mod tests {
             "provider descendant survived cancellation"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 另開 session 的 descendant，留下 `sys.argv[2]` 點名的那幾條管線，其餘關掉。
+    /// 寫下自己的 pid 才放 `ready`；沒有人放 `release` 的話六秒後自己走，
+    /// 壞掉的 build 不會留下永遠不結束的行程。
+    #[cfg(unix)]
+    const DETACHED_DESCENDANT: &str = r#"
+import os, pathlib, sys, time
+root = pathlib.Path(sys.argv[1])
+keep = sys.argv[2].split(',')
+if os.fork():
+    time.sleep(30)
+    sys.exit(0)
+os.setsid()
+for fd, name in ((0, 'stdin'), (1, 'stdout'), (2, 'stderr')):
+    if name not in keep:
+        os.close(fd)
+(root/'pid').write_text(str(os.getpid()))
+(root/'ready').touch()
+deadline = time.monotonic() + 6
+while not (root/'release').exists():
+    if time.monotonic() >= deadline:
+        (root/'expired').touch()
+        break
+    time.sleep(0.02)
+(root/'done').touch()
+"#;
+
+    /// 跑一趟會留下 detached descendant 的 provider；`cancel` 為假時讓它走到逾時。
+    /// 回傳這一趟的結局、還活著的工作目錄，以及那個 descendant 的 pid。
+    #[cfg(unix)]
+    fn run_with_detached_descendant(
+        keep: &str,
+        cancel: bool,
+    ) -> (SpawnOutcome, crate::provider_cli::PrivateWorkspace, i32) {
+        run_with_detached_descendant_then(keep, cancel, |_| {})
+    }
+
+    /// 同上；descendant 就緒之後、取消之前先跑 `once_ready`。
+    #[cfg(unix)]
+    fn run_with_detached_descendant_then(
+        keep: &str,
+        cancel: bool,
+        once_ready: impl FnOnce(&Path) + Send + 'static,
+    ) -> (SpawnOutcome, crate::provider_cli::PrivateWorkspace, i32) {
+        let root = crate::provider_cli::PrivateWorkspace::create().unwrap();
+        let dir = root.path().to_path_buf();
+        let mut consent = Consent::default();
+        consent.grant(Sheet::CloudReading, 1);
+        let cancellation = Cancellation::default();
+        let signal = cancellation.clone();
+        let ready = dir.join("ready");
+        let watched = dir.clone();
+        let observer = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(if cancel { 20 } else { 5 });
+            while !ready.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if ready.exists() {
+                once_ready(&watched);
+            }
+            if cancel {
+                signal.cancel();
+            }
+            assert!(ready.exists());
+        });
+        let result = spawn_cli_with_timeout_and_cancellation(
+            consent.cloud_permit().unwrap(),
+            not_stopped(&dir).unwrap(),
+            &"字".repeat(512 * 1024),
+            "python3",
+            &[
+                "-c".into(),
+                DETACHED_DESCENDANT.into(),
+                dir.display().to_string(),
+                keep.into(),
+            ],
+            // 取消的那幾趟由取消收尾；逾時放寬，慢的機器才不會先撞到它。
+            Duration::from_secs(if cancel { 30 } else { 2 }),
+            &cancellation,
+        );
+        observer.join().unwrap();
+        let pid = std::fs::read_to_string(dir.join("pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        (result, root, pid)
+    }
+
+    /// 行程已經不在，或只剩等人回收的殭屍。
+    #[cfg(target_os = "linux")]
+    fn gone(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat.rfind(')').is_some_and(|end| {
+                matches!(
+                    stat[end + 1..].split_ascii_whitespace().next(),
+                    Some("Z" | "X")
+                )
+            }),
+        }
+    }
+
+    /// 等的是「它真的走了」這件事，不是一段固定時間：SIGKILL 到行程放掉 fd、
+    /// 變成殭屍之間有一小段，取樣太早會讀到還沒收完的那一瞬間。
+    #[cfg(target_os = "linux")]
+    fn goes_away_within(pid: i32, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while !gone(pid) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_pipe_holders_cannot_delay_cancel_timeout_or_master_stop() {
+        // A separate session is outside killpg and holds all three pipes.
+        for cancel in [true, false] {
+            let (result, root, _pid) = run_with_detached_descendant("stdin,stdout,stderr", cancel);
+            let dir = root.path();
+            sister_hands::master_stop::engage(dir, 1).unwrap();
+            // 全停回報完成之後沒有人放它走。Linux 上它這時已經被收掉；兩秒遠短於
+            // 它自己的六秒退路，所以活著等到退路的那種 build 過不了這一條。
+            #[cfg(target_os = "linux")]
+            {
+                assert!(
+                    goes_away_within(_pid, Duration::from_secs(2)),
+                    "全停回報完成之後，握著管線的 detached descendant 還活著"
+                );
+                assert!(!dir.join("done").exists(), "它是自己跑完的，不是被收掉的");
+            }
+            // 其他 Unix 沒有 /proc 可以認出它：這一趟不等它，它之後自己結束。
+            #[cfg(not(target_os = "linux"))]
+            {
+                std::fs::write(dir.join("release"), "").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !dir.join("done").exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(dir.join("done").exists());
+                assert!(
+                    !dir.join("expired").exists(),
+                    "waited for the detached child's EOF"
+                );
+            }
+            assert_eq!(result.timed_out, !cancel);
+            assert!(!result.completed_the_ask());
+            assert!(result.payload_chars_written < 512 * 1024);
+            if cancel {
+                assert!(result.spawn_error.unwrap().contains("取消"));
+            }
+        }
+    }
+
+    /// 回覆管線都關了，只留著提示管線讀端的那一種：reader 馬上讀到 EOF，
+    /// 這一趟看起來乾乾淨淨地結束，而它手上還有沒讀完的提示。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_detached_descendant_holding_only_the_prompt_pipe_is_killed_with_the_invocation() {
+        let (result, _root, pid) = run_with_detached_descendant("stdin", true);
+        assert!(
+            result
+                .spawn_error
+                .as_deref()
+                .is_some_and(|error| error.contains("取消")),
+            "{result:?}"
+        );
+        assert!(
+            goes_away_within(pid, Duration::from_secs(2)),
+            "取消回來之後，握著提示管線的 detached descendant 還活著"
+        );
+    }
+
+    /// 三條管線都關掉再離開的行程摸不到這次的提示與回覆，收它不是這一層的事。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_detached_descendant_that_closed_every_pipe_is_left_alone() {
+        let (_result, root, pid) = run_with_detached_descendant("", true);
+        assert!(!gone(pid), "沒有握著任何一條管線的行程被收掉了");
+        std::fs::write(root.path().join("release"), "").unwrap();
+        assert!(goes_away_within(pid, Duration::from_secs(5)));
+        assert!(root.path().join("done").exists());
+        assert!(!root.path().join("expired").exists());
+    }
+
+    /// 先生一個孫行程再讓中間那層結束，孫行程就不是測試行程的 direct child。
+    /// 它先報自己的 pid；收到一個 pid 就去開那支行程的 stdout，回 `opened`；
+    /// 再收到一行就回 `alive`。被收掉的行程回不了話。
+    #[cfg(target_os = "linux")]
+    const EARLIER_PROCESS: &str = r#"
+import os, sys
+if os.fork():
+    os._exit(0)
+print(os.getpid(), flush=True)
+target = sys.stdin.readline().strip()
+held = os.open(f'/proc/{target}/fd/1', os.O_WRONLY)
+print('opened', flush=True)
+sys.stdin.readline()
+print('alive', flush=True)
+"#;
+
+    #[cfg(target_os = "linux")]
+    fn line_from(reader: &mut impl std::io::BufRead) -> String {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        line.trim_end().to_owned()
+    }
+
+    /// 比這次 invocation 更早就在跑的行程，後來才開到它的回覆管線：
+    /// 它不是這次生出來的，收尾不能收到它身上。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_older_than_the_invocation_is_left_alone_even_with_its_pipe_open() {
+        use std::io::BufReader;
+
+        let mut launcher = Command::new("python3")
+            .args(["-c", EARLIER_PROCESS])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut to_earlier = launcher.stdin.take().unwrap();
+        let mut from_earlier = BufReader::new(launcher.stdout.take().unwrap());
+        launcher.wait().unwrap();
+        let earlier: i32 = line_from(&mut from_earlier).parse().unwrap();
+        let earlier_started = detached_pipe_holders::started_at(earlier).unwrap();
+        // 啟動時刻以 clock tick 計。等到新行程的時刻真的比它晚，才開始這次 invocation。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut probe = Command::new("true").spawn().unwrap();
+            let probe_started = detached_pipe_holders::started_at(probe.id() as i32);
+            probe.wait().unwrap();
+            if probe_started.is_some_and(|started| started > earlier_started) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "clock tick 一直沒有前進");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let (tell, told) = std::sync::mpsc::channel();
+        let (result, _root, descendant) =
+            run_with_detached_descendant_then("stdin,stdout,stderr", true, move |dir| {
+                let descendant = std::fs::read_to_string(dir.join("pid")).unwrap();
+                writeln!(to_earlier, "{descendant}").unwrap();
+                let opened = line_from(&mut from_earlier);
+                let pipe = std::fs::read_link(format!("/proc/{descendant}/fd/1")).unwrap();
+                let shares = std::fs::read_dir(format!("/proc/{earlier}/fd"))
+                    .unwrap()
+                    .flatten()
+                    .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == pipe));
+                tell.send((opened, shares, to_earlier, from_earlier))
+                    .unwrap();
+            });
+        let (opened, shares, mut to_earlier, mut from_earlier) = told.recv().unwrap();
+        assert_eq!(opened, "opened");
+        assert!(shares, "前提不成立：較早的行程沒有開到這次的管線");
+        assert!(
+            result
+                .spawn_error
+                .as_deref()
+                .is_some_and(|error| error.contains("取消")),
+            "{result:?}"
+        );
+        assert!(
+            goes_away_within(descendant, Duration::from_secs(2)),
+            "這次 invocation 留下的 detached descendant 還活著"
+        );
+        let _ = writeln!(to_earlier, "still there?");
+        assert_eq!(
+            line_from(&mut from_earlier),
+            "alive",
+            "比這次 invocation 更早的行程被收掉了"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stat_line_gives_parent_and_start_time_whatever_the_command_name_contains() {
+        use detached_pipe_holders::{could_descend, parse_stat, started_at};
+
+        let line = |name: &str, parent: i32, started: u64| {
+            format!(
+                "4242 ({name}) S {parent} 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 {started} 21 22"
+            )
+        };
+        let (parent, early) = parse_stat(line("a) R 1 (b c", 77, 5_000).as_bytes()).unwrap();
+        assert_eq!(parent, 77);
+        let (_, same) = parse_stat(line("x", 1, 5_000).as_bytes()).unwrap();
+        let (_, late) = parse_stat(line("x", 1, 5_001).as_bytes()).unwrap();
+        assert_eq!(early, same);
+        assert!(early < late);
+        assert_eq!(parse_stat(b"4242 (cut short) S 1 2 3"), None);
+        assert_eq!(parse_stat(b"no closing parenthesis"), None);
+        // 名字被切在一個字的中間：整行不是合法 UTF-8，後面的欄位照樣讀得到。
+        let mut cut = b"4242 (\xe6\x88".to_vec();
+        cut.extend_from_slice(&line("", 77, 5_000).as_bytes()[6..]);
+        assert!(std::str::from_utf8(&cut).is_err());
+        assert_eq!(parse_stat(&cut), Some((77, early)));
+
+        // 同一個 tick 生出來的行程仍可能是它的；更早的不可能。
+        assert!(could_descend(Some(same), Some(early)));
+        assert!(could_descend(Some(late), Some(early)));
+        assert!(!could_descend(Some(early), Some(late)));
+        assert!(!could_descend(None, Some(early)));
+        assert!(!could_descend(Some(late), None));
+
+        // 真的 `/proc`：自己的 parent 對得上，子行程不會比自己早。
+        let me = std::process::id() as i32;
+        let stat = std::fs::read(format!("/proc/{me}/stat")).unwrap();
+        let (parent, _) = parse_stat(&stat).unwrap();
+        assert_eq!(parent as u32, std::os::unix::process::parent_id());
+        let mut child = Command::new("true").spawn().unwrap();
+        let child_started = started_at(child.id() as i32);
+        child.wait().unwrap();
+        assert!(could_descend(child_started, started_at(me)));
+    }
+
+    /// 檔名取中文的包裝腳本：核心只留檔名的前 15 個位元組，剛好切在一個字的中間。
+    /// 它的啟動時刻讀不到的話，這一趟留下的行程就一個都不會收。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_name_cut_inside_a_character_still_gives_its_start_time() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("sister-stat-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("我的agent腳本");
+        // 內建的 read 讓 shell 自己等在 stdin 上，名字不會被換成別的程式。
+        std::fs::write(&script, "#!/bin/sh\nread line\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut child = Command::new(&script).stdin(Stdio::piped()).spawn().unwrap();
+        let pid = child.id() as i32;
+        let raw = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+        let started = detached_pipe_holders::started_at(pid);
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            std::str::from_utf8(&raw).is_err(),
+            "前提不成立：這一行是合法的 UTF-8：{}",
+            String::from_utf8_lossy(&raw)
+        );
+        assert!(started.is_some(), "{}", String::from_utf8_lossy(&raw));
+    }
+
+    #[test]
+    fn a_cancellation_that_lands_during_spawn_never_hands_the_prompt_over() {
+        let dir =
+            std::env::temp_dir().join(format!("sister-cli-cancel-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sentinel = dir.join("provider-read-the-prompt");
+        let mut consent = Consent::default();
+        consent.grant(Sheet::CloudReading, 1);
+        let (command, args) = fake_cli(&dir, "{}", &sentinel);
+        let cancellation = Cancellation::default();
+        let during_spawn = cancellation.clone();
+
+        let outcome = spawn_cli_with_timeout_after_spawn(
+            consent.cloud_permit().unwrap(),
+            test_not_stopped(),
+            "不可出境",
+            &command,
+            &args,
+            SpawnSupervision {
+                timeout: Duration::from_secs(5),
+                cancellation: &cancellation,
+                after_spawn_before_attach: move |_: &Child| during_spawn.cancel(),
+            },
+        );
+
+        assert_eq!(outcome.process_start, ProcessStart::Started);
+        assert_eq!(outcome.payload_chars_written, 0, "{outcome:?}");
+        assert_eq!(
+            outcome.spawn_error.as_deref(),
+            Some(CANCELLED_BEFORE_PROMPT),
+            "取消要在 writer 開出來之前生效"
+        );
+        // 那支假 CLI 讀完整份 stdin 才寫 sentinel。
+        assert!(!sentinel.exists(), "取消之後 provider 還是讀到了提示");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_left_unsettled_is_killed_and_reaped_when_supervision_unwinds() {
+        let mut command = Command::new("sleep");
+        command.arg("60");
+        configure_managed_process(&mut command, false);
+        let child = command.spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let tree = ManagedProcessTree::attach(&child).unwrap();
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _supervised = SupervisedChild {
+                child,
+                tree,
+                settled: false,
+            };
+            panic!("supervision 中途炸掉");
+        }));
+
+        assert!(unwound.is_err());
+        // 已經 wait 過，所以連殭屍都不該剩：這個 pid 查無此人。
+        // SAFETY: signal 0 only probes for existence.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[test]
+    fn the_prompt_writer_stops_before_the_next_write_once_told_to() {
+        struct Counts(usize);
+        impl std::io::Write for Counts {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                // 一次只收一個 byte，讓「下一次 write 之前」有意義。
+                Ok(buf.len().min(1))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let calls = std::cell::Cell::new(0);
+        let mut sink = Counts(0);
+        // 第三次被問到才說停：前兩次各放行一個 byte。
+        let (written, _) = write_payload(&mut sink, "abcdef", &|| {
+            calls.set(calls.get() + 1);
+            calls.get() >= 3
+        })
+        .expect_err("被叫停的寫入不能回報整份送完");
+        assert_eq!(sink.0, 2, "叫停之後還多寫了");
+        assert_eq!(written, 2);
+    }
+
+    #[test]
+    fn join_until_leaves_a_stuck_thread_at_the_deadline_and_collects_a_finished_one() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        // 卡住的這一條自己最多等一分鐘。`join_until` 若不看期限，會陪它等完再回
+        // `Some`，底下那條斷言就會失敗，而不是讓整場測試掛著。
+        let stuck = std::thread::spawn(move || {
+            let _ = wait.recv_timeout(Duration::from_secs(60));
+            7
+        });
+        let outcome = join_until(stuck, Instant::now() + Duration::from_millis(100));
+        assert!(outcome.is_none(), "過了期限還在等一條沒結束的執行緒");
+        drop(release);
+
+        let done = std::thread::spawn(|| 7);
+        let outcome = join_until(done, Instant::now() + Duration::from_secs(60));
+        assert_eq!(outcome.map(|joined| joined.ok()), Some(Some(7)));
+    }
+
+    /// 寫入端握在行程樹以外的行程手上：它不會被這次呼叫收掉，管線也就不會 EOF。
+    /// Unix 的 reader 自己放手；Windows 的 `ReadFile` 叫不回來，靠 `finish` 的期限。
+    #[test]
+    fn a_reply_pipe_held_outside_the_process_tree_cannot_keep_finish_waiting() {
+        let mut holder = Command::new("python3")
+            .args(["-c", "import time; time.sleep(60)"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pipes = CliOutput::start(holder.stdout.take(), None);
+
+        let finished = pipes.finish();
+
+        // 先確認這一場真的測到「管線還開著」：握著它的行程在 finish 回來時還活著。
+        let holder_alive = holder.try_wait().unwrap().is_none();
+        let _ = holder.kill();
+        let _ = holder.wait();
+        assert!(holder_alive, "握著管線的行程自己結束了");
+        assert_eq!(
+            finished.expect_err("沒有 EOF 的管線不能算收到回覆"),
+            "CLI 結束後回覆管線仍未關閉"
+        );
     }
 
     #[cfg(unix)]
@@ -2912,7 +3876,8 @@ mod tests {
         }
 
         let payload = "甲乙abc";
-        let (written, error) = write_payload(&mut StopsAfter(3), payload).expect_err("管線要斷");
+        let (written, error) =
+            write_payload(&mut StopsAfter(3), payload, &|| false).expect_err("管線要斷");
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
         assert_eq!(written, 1, "只完整寫進第一個中文字");
         assert_ne!(written, payload.chars().count(), "不能把整包記成已送出");

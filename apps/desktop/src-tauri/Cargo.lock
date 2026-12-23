@@ -515,9 +515,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.2"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "time",
  "version_check",
@@ -3499,7 +3499,7 @@ checksum = "8ee5873ec9cce0195efcb7a4e9507a04cd49aec9c83d0389df45b1ef7ba2e649"
 
 [[package]]
 name = "sister-assets"
-version = "0.1.0-alpha.171"
+version = "0.1.0-alpha.172"
 dependencies = [
  "fs4",
  "getrandom 0.2.17",
@@ -3510,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "sister-core"
-version = "0.1.0-alpha.171"
+version = "0.1.0-alpha.172"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3525,13 +3525,12 @@ dependencies = [
  "sister-hands",
  "thiserror 2.0.20",
  "toml 0.9.12+spec-1.1.0",
- "tracing",
  "windows 0.62.2",
 ]
 
 [[package]]
 name = "sister-desktop"
-version = "0.1.0-alpha.171"
+version = "0.1.0-alpha.172"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3559,7 +3558,7 @@ dependencies = [
 
 [[package]]
 name = "sister-hands"
-version = "0.1.0-alpha.171"
+version = "0.1.0-alpha.172"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3576,7 +3575,7 @@ dependencies = [
 
 [[package]]
 name = "sister-shell"
-version = "0.1.0-alpha.171"
+version = "0.1.0-alpha.172"
 dependencies = [
  "serde",
  "serde_json",
@@ -3585,7 +3584,7 @@ dependencies = [
 
 [[package]]
 name = "sister-tts"
-version = "0.1.0-alpha.171"
+version = "0.1.0-alpha.172"
 dependencies = [
  "serde",
  "serde_json",
@@ -3594,9 +3593,10 @@ dependencies = [
 
 [[package]]
 name = "sister-usage"
-version = "0.1.0-alpha.171"
+version = "0.1.0-alpha.172"
 dependencies = [
  "chrono",
+ "libc",
  "serde",
  "serde_json",
  "ureq",

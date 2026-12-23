@@ -39,7 +39,8 @@
 use anyhow::{Context, Result};
 use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
-use std::fs::{File, Metadata, OpenOptions};
+use sister_hands::master_stop::opened_handle_is_regular;
+use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -679,7 +680,7 @@ fn load_for_shared_consent_admission(data_dir: &Path) -> Result<(Consent, Option
         .metadata()
         .with_context(|| format!("驗證同意書 {} 失敗", consent_path.display()))?;
     anyhow::ensure!(
-        opened_lock_is_regular(&metadata),
+        opened_handle_is_regular(&metadata),
         "同意書不是普通的 non-reparse 檔案：{}",
         consent_path.display()
     );
@@ -774,26 +775,11 @@ fn open_consent_lock(data_dir: &Path) -> Result<File> {
         .metadata()
         .with_context(|| format!("驗證同意書鎖 {}", path.display()))?;
     anyhow::ensure!(
-        opened_lock_is_regular(&metadata),
+        opened_handle_is_regular(&metadata),
         "同意書鎖不是普通的 non-reparse 檔案：{}",
         path.display()
     );
     Ok(file)
-}
-
-fn opened_lock_is_regular(metadata: &Metadata) -> bool {
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return false;
-        }
-    }
-    true
 }
 
 fn save_atomic_unlocked(data_dir: &Path, consent: &Consent) -> Result<()> {

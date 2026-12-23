@@ -12,6 +12,8 @@ use crate::model::{
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::path::Path;
 
 pub const STORE_SCHEMA: &str = "ai-sister/usage-public-status/v1";
@@ -74,7 +76,7 @@ impl DedupStore {
 
     pub fn load(data_dir: &Path) -> Result<Self> {
         let path = Self::path(data_dir);
-        match std::fs::read(&path) {
+        match read_regular_file(&path) {
             Ok(bytes) => Self::parse_bytes(&bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::empty()),
             Err(_) => Err(Error::StoreUnreadable),
@@ -94,7 +96,7 @@ impl DedupStore {
         let bytes = serde_json::to_vec_pretty(self).map_err(|_| Error::StoreUnwritable)?;
         let final_path = Self::path(data_dir);
         let tmp = data_dir.join(format!("{STORE_FILE_NAME}.tmp"));
-        std::fs::write(&tmp, &bytes).map_err(|_| Error::StoreUnwritable)?;
+        write_regular_file(&tmp, &bytes).map_err(|_| Error::StoreUnwritable)?;
         std::fs::rename(&tmp, final_path).map_err(|_| Error::StoreUnwritable)
     }
 
@@ -126,6 +128,65 @@ impl DedupStore {
         self.cached_board = Some(board.clone());
         self.cached_updated_at = Some(board.updated_at.clone());
         self.baseline_complete = true;
+    }
+}
+
+/// 查詢是握著全停在等的那一格讀寫狀態檔的，所以開檔不能卡住：不等 FIFO 的另一端，
+/// 開到的不是一般檔案就不碰。
+fn open_regular_file(options: &mut std::fs::OpenOptions, path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_regular_file(File::options().read(true), path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn write_regular_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    open_regular_file(
+        File::options().write(true).create(true).truncate(true),
+        path,
+    )?
+    .write_all(bytes)
+}
+
+/// 設定頁一次存檔的編號：哪一次開啟的設定頁，那一頁送出的第幾筆。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct SaveTicket {
+    page: u64,
+    sequence: u64,
+}
+
+/// 設定頁的存檔照送出的順序算數，不照排到的順序。
+///
+/// 每一筆都帶著四格完整的值，而原生端不在主執行緒上處理它們：兩筆同時在路上時，
+/// 較早送出的那筆可能較晚排到。讓它寫下去，留在設定檔裡的就不是他最後選的那一份。
+#[derive(Debug, Default)]
+pub struct SaveOrder {
+    last: Option<SaveTicket>,
+}
+
+impl SaveOrder {
+    /// 這一筆該不該寫。同一頁裡比它晚送出的已經排到過，就不寫。
+    /// 換了一頁（設定視窗重開）從頭算起：序號是每一頁自己數的。
+    pub fn admit(&mut self, ticket: SaveTicket) -> bool {
+        let superseded = self
+            .last
+            .is_some_and(|last| last.page == ticket.page && ticket.sequence <= last.sequence);
+        if !superseded {
+            self.last = Some(ticket);
+        }
+        !superseded
     }
 }
 
@@ -1115,6 +1176,186 @@ mod tests {
         assert!(live.board_is_live);
         assert!(live.fetch_error.is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn store_scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sister-usage-store-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    fn mkfifo(path: &Path) {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    /// 在另一條執行緒上做 `work` 並等它回來。卡住的話是這一條測試失敗，不是整支測試檔停住。
+    #[cfg(unix)]
+    fn without_blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(work()));
+        recv.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("卡住了")
+    }
+
+    /// 狀態檔的位置上是一條沒有寫入端的管線。查詢握著全停在等的那一格讀這個檔案，
+    /// 卡在這裡，全停就永遠等不到它。
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_the_store_is_unreadable_instead_of_blocking() {
+        let dir = store_scratch("fifo-load");
+        mkfifo(&DedupStore::path(&dir));
+        let at = dir.clone();
+        let loaded = without_blocking(move || DedupStore::load(&at));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(loaded, Err(Error::StoreUnreadable));
+    }
+
+    /// 管線裡就算已經躺著一份完整的狀態，也不讀：它不是一般檔案。
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_that_already_holds_a_whole_store_is_still_not_read() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = store_scratch("fifo-full");
+        let path = DedupStore::path(&dir);
+        mkfifo(&path);
+        // 先留一個讀取端，寫進去的那一份才留得住；寫入端寫完就關，讀的人讀得到結尾。
+        let keep = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        let whole = serde_json::to_vec(&DedupStore::empty()).unwrap();
+        // 前提：這幾個位元組放在一般檔案裡是讀得回來的一份狀態。
+        assert_eq!(DedupStore::parse_bytes(&whole), Ok(DedupStore::empty()));
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&whole)
+            .unwrap();
+
+        let at = dir.clone();
+        let loaded = without_blocking(move || DedupStore::load(&at));
+        drop(keep);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(loaded, Err(Error::StoreUnreadable));
+    }
+
+    /// 暫存檔的位置上是一條沒有讀取端的管線：存檔回報寫不進去，不卡住。
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_the_temporary_file_is_unwritable_instead_of_blocking() {
+        let dir = store_scratch("fifo-save");
+        mkfifo(&dir.join(format!("{STORE_FILE_NAME}.tmp")));
+        let at = dir.clone();
+        let saved = without_blocking(move || DedupStore::empty().save(&at));
+        let moved = std::fs::symlink_metadata(DedupStore::path(&dir)).is_ok();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(saved, Err(Error::StoreUnwritable));
+        assert!(!moved);
+    }
+
+    /// 那條管線有人在讀也一樣：不往裡面寫，也不把它換到狀態檔的位置上。
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_with_a_reader_in_place_of_the_temporary_file_is_not_moved_into_place() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = store_scratch("fifo-save-read");
+        let tmp = dir.join(format!("{STORE_FILE_NAME}.tmp"));
+        mkfifo(&tmp);
+        let mut reader = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&tmp)
+            .unwrap();
+
+        let at = dir.clone();
+        let saved = without_blocking(move || DedupStore::empty().save(&at));
+        let moved = std::fs::symlink_metadata(DedupStore::path(&dir)).is_ok();
+        let mut received = Vec::new();
+        // 沒有寫入端也沒有資料時，這裡讀到的是結尾。
+        reader.read_to_end(&mut received).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(saved, Err(Error::StoreUnwritable));
+        assert!(!moved);
+        assert!(received.is_empty(), "{} bytes", received.len());
+    }
+
+    /// 一般檔案照舊：存得進去、讀得回來，暫存檔不留下。
+    #[test]
+    fn an_ordinary_store_file_round_trips_and_leaves_no_temporary_file() {
+        let dir = store_scratch("ordinary");
+        let mut store = DedupStore::empty();
+        store.last_attempt_unix_ms = Some(1_757_644_836_000);
+        store.save(&dir).unwrap();
+        // 第二次存檔要蓋得過第一次留下的那一份。
+        store.last_attempt_unix_ms = Some(1_757_644_836_001);
+        store.save(&dir).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let loaded = DedupStore::load(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(loaded, Ok(store));
+        assert_eq!(names, [std::ffi::OsString::from(STORE_FILE_NAME)]);
+    }
+
+    fn ticket(page: u64, sequence: u64) -> SaveTicket {
+        SaveTicket { page, sequence }
+    }
+
+    #[test]
+    fn saves_from_one_page_count_in_the_order_they_were_sent() {
+        let mut order = SaveOrder::default();
+        assert!(order.admit(ticket(7, 1)));
+        assert!(order.admit(ticket(7, 2)));
+        // 第 4 筆先排到，第 3 筆晚到：晚到的舊值不寫。
+        assert!(order.admit(ticket(7, 4)));
+        assert!(!order.admit(ticket(7, 3)));
+        // 同一筆不寫第二次；被擋下的那一筆也沒有把紀錄往回撥。
+        assert!(!order.admit(ticket(7, 4)));
+        assert!(order.admit(ticket(7, 5)));
+    }
+
+    /// 序號是每一頁自己從 1 數的。設定視窗重開之後的第一筆不能被上一頁的序號擋掉。
+    #[test]
+    fn a_reopened_page_starts_its_own_count() {
+        let mut order = SaveOrder::default();
+        assert!(order.admit(ticket(7, 5)));
+        assert!(order.admit(ticket(8, 1)));
+        assert!(!order.admit(ticket(8, 1)));
+        assert!(order.admit(ticket(8, 2)));
+    }
+
+    /// 設定頁送來的就是這個形狀；頁碼最大到 JavaScript 的安全整數。
+    #[test]
+    fn a_ticket_is_read_from_what_the_page_sends() {
+        let sent = r#"{"page":9007199254740990,"sequence":2}"#;
+        assert_eq!(
+            serde_json::from_str::<SaveTicket>(sent).unwrap(),
+            ticket(9_007_199_254_740_990, 2)
+        );
+        // 兩格不能對調：對調之後同一頁的下一筆會被當成另一頁。
+        let mut order = SaveOrder::default();
+        assert!(order.admit(serde_json::from_str(sent).unwrap()));
+        assert!(!order.admit(ticket(9_007_199_254_740_990, 1)));
     }
 
     #[test]

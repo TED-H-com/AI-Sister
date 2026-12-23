@@ -26,7 +26,6 @@ toml.workspace = true
 regex.workspace = true
 chrono.workspace = true
 rusqlite.workspace = true
-tracing.workspace = true
 directories.workspace = true
 getrandom.workspace = true
 fs4.workspace = true
