@@ -7,6 +7,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+# 沒有自己宣告 permissions 的 job（linux、linux_preview、msrv、macos_spike、windows）
+# 只 checkout、用 cache 與上傳 artifact，唯讀就夠。release 與 website 在各自的 job
+# 另外宣告寫入權限；job 層的宣告會整份取代這裡，不是相加。
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
