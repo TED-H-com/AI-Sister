@@ -28,9 +28,10 @@ pub struct Runtime {
     pub active_generation: Arc<AtomicU64>,
     pub admission: Arc<Mutex<()>>,
     pub transition: Arc<Mutex<()>>,
-    /// 一趟查詢的結果在這把鎖裡交出去：最後一次問世代、存狀態檔、交給畫面和角色
-    /// 那一句。作廢也拿它（[`discard_in_flight`]），所以作廢一回來，被作廢的那一趟
-    /// 就什麼都不會再出去。裡面沒有連線，也不掃本機用量目錄。
+    /// 用量的事件全部在這把鎖裡送出去：一趟查詢交結果（最後一次問世代、存狀態檔、
+    /// 交給畫面和角色那一句），以及其他每一份畫面（[`publish_current`]）。作廢也拿它
+    /// （[`discard_in_flight`]），所以事件出去的順序就是世代的順序：作廢一回來，比它
+    /// 舊的畫面和那一句一份都不會再出去。裡面沒有連線，也不掃本機用量目錄。
     commit: Mutex<()>,
     /// 設定頁的存檔一次只寫一筆；裡面記著已經排到的最後一筆。只有
     /// [`save_in_order`] 碰它。
@@ -116,15 +117,38 @@ pub fn wait_for_transport(runtime: &Runtime) {
 /// 只讓進行中的查詢作廢，不等它的連線。系統匣全停只走這一支：連線由全停自己的
 /// activity drain 等完，按鍵不能卡在一次最長 20 秒的查詢後面。
 ///
-/// 它只排在「正在交出結果」的那一段後面（[`Runtime::commit`]）：那一段是寫一個小
-/// 狀態檔加上送兩個事件。排過去之後才讓世代前進，所以這支一回來，舊的那一趟就
-/// 不會再存檔、不會再畫、角色也不會再說。
-pub fn discard_in_flight(runtime: &Runtime) {
+/// 它只排在「正在送事件」的那一段後面（[`Runtime::commit`]）：最長是寫一個小狀態檔
+/// 加上送兩個事件。排過去之後才讓世代前進，所以這支一回來，舊的那一趟就不會再存檔、
+/// 不會再畫、角色也不會再說。回傳前進之後的世代：作廢的一方拿它交現在的樣子。
+pub fn discard_in_flight(runtime: &Runtime) -> u64 {
     let _commit = runtime
         .commit
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     crate::advance_generation(&runtime.generation, next_generation);
+    runtime.generation.load(Ordering::Acquire)
+}
+
+/// 一份畫面交給畫面：握著 [`Runtime::commit`] 再問一次世代，還是 `generation` 才交。
+/// 交結果以外的每一份用量畫面都從這裡出去，所以作廢一回來，比它舊的畫面就不會插到
+/// 作廢那一方交的畫面後面。交了回 `true`。
+///
+/// `publish` 在鎖裡跑：只能送事件，不能等主執行緒，也不能再碰這個 `Runtime`。
+pub fn publish_current(
+    runtime: &Runtime,
+    generation: u64,
+    view: &UsageStatusView,
+    publish: impl FnOnce(&UsageStatusView, Option<&UsageResetReactionView>),
+) -> bool {
+    let _commit = runtime
+        .commit
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if runtime.generation.load(Ordering::Acquire) != generation {
+        return false;
+    }
+    publish(view, None);
+    true
 }
 
 pub fn read_view(runtime: &Runtime, data_dir: Option<&Path>, stopped: bool) -> UsageStatusView {
@@ -199,20 +223,36 @@ fn view_after_invalidation(
     runtime: &Runtime,
     data_dir: Option<&Path>,
     stopped: bool,
+    expected_generation: u64,
 ) -> UsageStatusView {
     let stopped = stopped || data_dir.is_some_and(sister_hands::master_stop::is_stopped);
-    read_view(runtime, data_dir, stopped)
+    voided(read_view(runtime, data_dir, stopped), expected_generation)
 }
 
-/// 查一次公開看板。每一條路都把結果交給 `publish` 恰好一次，再回同一份畫面。
+/// 被作廢的那一趟交回的畫面標上它開始時的世代：畫面已經畫過更新世代的樣子，就認得出
+/// 這一份比較舊。看板還開著、也沒停的話，畫面說這一趟作廢了：底下列的是存著的上一份，
+/// 不是這一趟查到的，也不能被說成「這次沒有連線」。關閉或全停中的畫面照原樣。
+fn voided(mut view: UsageStatusView, expected_generation: u64) -> UsageStatusView {
+    view.generation = expected_generation;
+    if view.enabled == Some(true) && !view.stopped {
+        view.fetch_error = Some(QUERY_VOIDED.to_owned());
+    }
+    view
+}
+
+/// 被作廢的那一趟在畫面上的說法。設定頁印成「公開看板這次沒查到：……」。
+const QUERY_VOIDED: &str = "查詢在全停或設定變更時作廢，結果沒有留下";
+
+/// 查一次公開看板，回這一趟的畫面。還算數的畫面交給 `publish` 恰好一次；被作廢的
+/// 不交，作廢的那一方自己交現在的樣子。
 ///
-/// 連線做完之後，結果在 [`Runtime::commit`] 裡交出去：握著鎖再問一次世代，還算數才
-/// 存狀態檔、才把畫面和角色那一句交給 `publish`。作廢也拿同一把鎖，所以全停或設定頁
-/// 存檔一作廢，被作廢的那一趟就不會再存、不會再畫、角色也不會再說。交結果的這一路，
-/// 全停那一格和排隊的鎖都握到交完為止。
+/// 連線做完之後，結果在 [`Runtime::commit`] 裡交出去：握著鎖再問一次世代、拿到全停的
+/// 邊界，都還算數才存狀態檔、才把畫面和角色那一句交給 `publish`。作廢也拿同一把鎖，
+/// 所以全停或設定頁存檔一作廢，被作廢的那一趟就不會再存、不會再畫、角色也不會再說。
+/// 沒有結果的那幾條路也在同一把鎖裡交（[`publish_current`]）。
 ///
-/// 交結果的那一次 `publish` 在鎖裡跑，系統匣全停會排在它後面：它只能送事件，不能等
-/// 主執行緒，也不能再碰這個 `Runtime`。沒有結果的那幾條路在鎖外交。
+/// `publish` 都在鎖裡跑，作廢會排在它後面：它只能送事件，不能等主執行緒，也不能再碰
+/// 這個 `Runtime`。
 pub fn refresh_blocking(
     runtime: &Runtime,
     data_dir: Option<&Path>,
@@ -223,7 +263,7 @@ pub fn refresh_blocking(
 ) -> UsageStatusView {
     let fetched = match query(runtime, data_dir, stopped, reason, expected_generation) {
         Queried::Answered(view) => {
-            publish(&view, None);
+            publish_current(runtime, expected_generation, &view, publish);
             return view;
         }
         Queried::Fetched(fetched) => fetched,
@@ -234,9 +274,10 @@ pub fn refresh_blocking(
             committed.view
         }
         None => {
-            // 被作廢了：什麼都沒存。重問全停再畫，這一段不握鎖。
-            let view = view_after_invalidation(runtime, data_dir, stopped);
-            publish(&view, None);
+            // 沒有交：什麼都沒存。重問全停再畫。世代沒變的話（別的行程發出的全停）
+            // 這一份照樣交；作廢它的若是這個行程，那一方自己會交。
+            let view = view_after_invalidation(runtime, data_dir, stopped, expected_generation);
+            publish_current(runtime, expected_generation, &view, publish);
             view
         }
     }
@@ -245,7 +286,7 @@ pub fn refresh_blocking(
 /// 查詢停在哪裡。一趟查詢只產生一個、只搬一次，兩個 variant 差多大都不值得配置堆積。
 #[allow(clippy::large_enum_variant)]
 enum Queried<'a> {
-    /// 沒有結果要交：讀不到設定、被作廢、被全停擋下。這一份畫面照實交出去。
+    /// 沒有結果要交：讀不到設定、被作廢、被全停擋下。這一份畫面還算數才交出去。
     Answered(UsageStatusView),
     /// 連線做完了，結果還沒交出去。
     Fetched(Fetched<'a>),
@@ -267,17 +308,20 @@ struct Fetched<'a> {
     held: Held<'a>,
 }
 
-/// 算數而且存過的結果。還握著 commit：放掉它之前，作廢都排在後面。
+/// 算數而且存過的結果。還握著 commit 和全停的邊界：放掉之前，作廢和全停的發出都排在
+/// 後面。
 struct Committed<'a> {
     view: UsageStatusView,
     reaction: Option<UsageResetReactionView>,
+    _boundary: sister_hands::master_stop::ActivityBoundary,
     _commit: MutexGuard<'a, ()>,
     _held: Held<'a>,
 }
 
 impl<'a> Fetched<'a> {
-    /// 握著 commit 再問一次世代。還算數才存狀態檔，算出畫面和角色那一句，連同鎖一起
-    /// 交回去；已經作廢就什麼都不存，回 `None`。
+    /// 握著 commit 再問一次世代，再拿全停的邊界。都還算數才存狀態檔，算出畫面和角色
+    /// 那一句，連同鎖和邊界一起交回去；已經作廢、或全停已經發出（系統匣或別的行程的
+    /// `sister stop-all`）就什麼都不存，回 `None`。
     fn commit(
         self,
         runtime: &'a Runtime,
@@ -291,6 +335,8 @@ impl<'a> Fetched<'a> {
         if runtime.generation.load(Ordering::Acquire) != expected_generation {
             return None;
         }
+        // 別的行程發出全停不會讓這裡的世代前進；這一格擋得住它。
+        let boundary = self.held._admit.boundary()?;
         let Fetched {
             dir,
             settings,
@@ -315,6 +361,7 @@ impl<'a> Fetched<'a> {
                     outcome.view.board_is_live,
                 ),
                 reaction: None,
+                _boundary: boundary,
                 _commit: commit,
                 _held: held,
             });
@@ -348,6 +395,7 @@ impl<'a> Fetched<'a> {
                 outcome.view.board_is_live,
             ),
             reaction,
+            _boundary: boundary,
             _commit: commit,
             _held: held,
         })
@@ -363,7 +411,12 @@ fn query<'a>(
     expected_generation: u64,
 ) -> Queried<'a> {
     if runtime.generation.load(Ordering::Acquire) != expected_generation {
-        return Queried::Answered(view_after_invalidation(runtime, data_dir, stopped));
+        return Queried::Answered(view_after_invalidation(
+            runtime,
+            data_dir,
+            stopped,
+            expected_generation,
+        ));
     }
     let path = match sister_core::config::Config::default_path() {
         Some(path) => path,
@@ -404,7 +457,12 @@ fn query<'a>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if runtime.generation.load(Ordering::Acquire) != expected_generation {
-        return Queried::Answered(view_after_invalidation(runtime, data_dir, stopped));
+        return Queried::Answered(view_after_invalidation(
+            runtime,
+            data_dir,
+            stopped,
+            expected_generation,
+        ));
     }
     // 排到自己才讀狀態檔。前一趟查詢存回去的結果要算進來：拿它存檔之前的那一份
     // 往下做，會把它的結果蓋掉，同一次重置也會再說一次。
@@ -452,7 +510,12 @@ fn query<'a>(
             runtime
                 .active_generation
                 .store(NO_ACTIVE_GENERATION, Ordering::Release);
-            return Queried::Answered(view_after_invalidation(runtime, data_dir, stopped));
+            return Queried::Answered(view_after_invalidation(
+                runtime,
+                data_dir,
+                stopped,
+                expected_generation,
+            ));
         }
         if sister_hands::master_stop::is_stopped(dir)
             || runtime.generation.load(Ordering::Acquire) != expected_generation
@@ -461,7 +524,12 @@ fn query<'a>(
             runtime
                 .active_generation
                 .store(NO_ACTIVE_GENERATION, Ordering::Release);
-            return Queried::Answered(view_after_invalidation(runtime, data_dir, stopped));
+            return Queried::Answered(view_after_invalidation(
+                runtime,
+                data_dir,
+                stopped,
+                expected_generation,
+            ));
         }
         let client = sister_usage::PublicStatusClient::new();
         let outcome = sister_usage::refresh_board(&client, &mut store, &adapter, request, || {
@@ -583,7 +651,12 @@ mod tests {
 
     #[test]
     fn the_tray_discards_in_flight_work_without_waiting_for_its_transport() {
-        let seen = while_a_transport_is_running(discard_in_flight, Duration::from_secs(10));
+        let seen = while_a_transport_is_running(
+            |runtime| {
+                discard_in_flight(runtime);
+            },
+            Duration::from_secs(10),
+        );
         assert!(seen.invalidated);
         assert!(
             seen.returned_early,
@@ -872,10 +945,16 @@ mod tests {
             .expect("世代沒變，結果應該算數");
         let (done, waited) = mpsc::channel();
         let discarding = Arc::clone(&runtime);
+        // 作廢那條執行緒真的開始跑了才算時間：不然「還沒回來、世代沒動」可能只是它還沒
+        // 排到，先讓世代前進、後拿鎖的寫法也會通過。
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let starting = Arc::clone(&started);
         let worker = std::thread::spawn(move || {
+            starting.wait();
             discard_in_flight(&discarding);
             let _ = done.send(());
         });
+        started.wait();
         let returned_early = waited.recv_timeout(Duration::from_millis(300)).is_ok();
         let generation_while_handing_over = generation(&runtime);
         drop(committed);
@@ -906,5 +985,107 @@ mod tests {
             committed.view.config_error.as_deref(),
             Some(sister_usage::usage_store_unwritable_message())
         );
+    }
+
+    /// 別的行程（`sister stop-all`）發出全停，這裡的世代不會前進。連線做完之後才發出的，
+    /// 結果一樣不存、不說；全停的收尾等這一趟放手才走完。
+    #[test]
+    fn a_stop_requested_by_another_process_keeps_the_result_from_being_handed_over() {
+        let dir = scratch_dir("stop-elsewhere");
+        let runtime = Runtime::new();
+        let fetched = fetched_with_a_new_reset(&runtime, &dir);
+        let (pending, published) = mpsc::channel();
+        let stopping = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                sister_hands::master_stop::engage_with_pending_observer(&dir, 1, move || {
+                    let _ = pending.send(());
+                })
+            })
+        };
+        published
+            .recv_timeout(Duration::from_secs(10))
+            .expect("前提：全停已經發出");
+        assert!(
+            fetched.commit(&runtime, false, 0).is_none(),
+            "全停已經發出，結果還是交出去了"
+        );
+        assert_eq!(
+            stored_codex_reset(&dir).as_deref(),
+            Some("codex:2026-09-12"),
+            "全停已經發出，結果還是存進狀態檔了"
+        );
+        assert!(!commit_is_held(&runtime));
+        stopping
+            .join()
+            .expect("stop thread")
+            .expect("這一趟放手之後，全停走完");
+        assert_eq!(generation(&runtime), 0, "前提：擋下它的是全停，不是世代");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 結果以外的畫面：世代還是那一代才交，而且是握著 commit 交的；作廢之後舊的那一份
+    /// 不交，作廢那一方拿到的新世代照樣交得出去。
+    #[test]
+    fn a_view_goes_out_only_inside_the_lock_and_only_while_its_generation_is_current() {
+        let runtime = Runtime::new();
+        let view = unreadable(0, false, "讀不到");
+        let mut seen = Vec::new();
+        assert!(publish_current(&runtime, 0, &view, |_, reaction| {
+            seen.push((commit_is_held(&runtime), reaction.is_none()));
+        }));
+        assert_eq!(seen, [(true, true)]);
+        let current = discard_in_flight(&runtime);
+        assert_eq!(current, generation(&runtime));
+        assert!(!publish_current(&runtime, 0, &view, |_, _| {
+            seen.push((false, false));
+        }));
+        assert_eq!(seen.len(), 1, "作廢之後，舊世代的畫面還是交出去了");
+        assert!(publish_current(&runtime, current, &view, |_, _| {
+            seen.push((true, true));
+        }));
+        assert_eq!(seen.len(), 2);
+        assert!(!commit_is_held(&runtime));
+    }
+
+    /// 被作廢的那一趟：看板開著、沒停，畫面說作廢了；關閉或全停中的畫面照原樣。三種都
+    /// 帶它開始時的世代，不是讀畫面那時的：作廢它的那一方交的畫面比較新，畫面拿世代
+    /// 認得出來。
+    #[test]
+    fn a_voided_query_says_so_only_while_the_board_is_on_and_running() {
+        let view = |enabled, stopped| {
+            project(
+                5,
+                true,
+                None,
+                stopped,
+                &UsageSettings {
+                    public_status_enabled: enabled,
+                    reset_reaction: false,
+                    local_sessions_enabled: false,
+                    local_sessions_dir: String::new(),
+                },
+                &DedupStore::empty(),
+                sister_usage::UnavailableLocalUsage.report(),
+                sister_usage::ServedFrom::CooldownCache,
+                None,
+                None,
+                true,
+            )
+        };
+        assert_eq!(
+            voided(view(true, false), 2).fetch_error.as_deref(),
+            Some(QUERY_VOIDED)
+        );
+        assert_eq!(voided(view(false, false), 2).fetch_error, None);
+        assert_eq!(voided(view(true, true), 2).fetch_error, None);
+        for (enabled, stopped) in [(true, false), (false, false), (true, true)] {
+            assert_eq!(
+                view(enabled, stopped).generation,
+                5,
+                "前提：讀到的是現在的世代"
+            );
+            assert_eq!(voided(view(enabled, stopped), 2).generation, 2);
+        }
     }
 }

@@ -270,6 +270,13 @@ check('closed-panel-not-repainted',p.el('[data-cli-board]').textContent.includes
 p.el('[data-cli-status]').open=true;
 p.events['usage-status-changed']({payload:{config_readable:true,enabled:true,board_live:false,last_success_unix_ms:1,products:[{name:'Claude',reset:'confirmed',announced_at:'fixture-time'}]}});
 check('stored-global-board-labelled',p.el('[data-cli-board]').textContent.includes('上次儲存的紀錄：Claude：已驗證重置（fixture-time）'));
+// 讀取的回覆和事件走不同的路：比畫過的那一份舊的世代晚到，不畫；同一代照畫。
+p.events['usage-status-changed']({payload:{generation:2,stopped:true,config_readable:true,enabled:true}});
+check('newer-generation-paints',p.el('[data-cli-board]').textContent==='公開看板已停止');
+p.events['usage-status-changed']({payload:{generation:1,config_readable:true,enabled:true,board_live:true,products:[{name:'Claude',reset:'none'}]}});
+check('older-generation-not-repainted',p.el('[data-cli-board]').textContent==='公開看板已停止');
+p.events['usage-status-changed']({payload:{generation:2,config_readable:true,enabled:false}});
+check('same-generation-repaints',p.el('[data-cli-board]').textContent.includes('未開啟'));
 let finishClosed;
 const closed = boot({cli_status_read:()=>new Promise(r=>{finishClosed=r;})});
 closed.el('[data-cli-status]').open=true;closed.el('[data-cli-status]').handlers.toggle();await tick();

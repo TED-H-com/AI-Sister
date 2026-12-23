@@ -4879,6 +4879,26 @@ console.log("71. 全停 detail 講得出正確的解除入口");
   check("全停 detail 不指向 pause 恢復鍵", !p.line().includes("▶") && !p.line().includes("繼續"), p.line());
 }
 
+console.log("71b. 全停中不貼公開看板重置那一句");
+{
+  const p = await open({
+    recording_state: "recording",
+    recorder_supervisor_state: supervisor("running"),
+  });
+  const reset = () => p.node("[data-usage-reset-line]");
+  const say = { line: "公開看板剛確認一次 Codex 重置。這是全球產品公告，不是你的帳號額度。" };
+  await p.fromOutside("usage-reset-reaction", say);
+  check("前提：沒全停時貼得出那一句", reset().hidden === false && reset().textContent === say.line, reset().textContent);
+  await p.fromOutside("master-stop-changed", "stopped");
+  check("前提：全停把那一句收掉", reset().hidden === true, reset().textContent);
+  // 全停前就排進佇列的那一句，晚到。
+  await p.fromOutside("usage-reset-reaction", say);
+  check("全停之後才到的那一句不貼", reset().hidden === true && reset().textContent === "", reset().textContent);
+  await p.fromOutside("master-stop-changed", "clear");
+  await p.fromOutside("usage-reset-reaction", say);
+  check("解除全停之後照常貼", reset().hidden === false && reset().textContent === say.line, reset().textContent);
+}
+
 console.log("72. 解除全停之後，原本的暫停要回來");
 {
   const p = await open({

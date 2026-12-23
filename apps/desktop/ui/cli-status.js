@@ -9,6 +9,8 @@ const invoke = globalThis.__TAURI__?.core?.invoke ?? null;
 const ids = ['claude', 'codex', 'grok', 'gemini'];
 let generation = 0;
 let busy = false;
+// 畫過的看板裡最新的原生世代。事件和讀取的回覆走不同的路，晚到的舊畫面不畫。
+let boardGeneration = -1;
 function bubbleVisible() {
   return document.body.classList.contains('has-hits') ||
     document.body.classList.contains('has-consent-guide');
@@ -29,6 +31,10 @@ function failureReason(error) {
   return reason === '查詢已停止' ? reason : '問不到；請重新查詢';
 }
 function paintBoard(view) {
+  if (Number.isSafeInteger(view?.generation)) {
+    if (view.generation < boardGeneration) return;
+    boardGeneration = view.generation;
+  }
   if (view?.stopped) board.textContent = '公開看板已停止';
   else if (!view?.config_readable) board.textContent = '公開看板問不到；可重新查詢';
   else if (!view.enabled) board.textContent = '公開看板未開啟，可到設定開啟';

@@ -1393,6 +1393,15 @@ fn run_master_stop_job(job: MasterStopJob) {
         {
             tracing::error!("全停已開始排乾，但 tray 主迴圈已經結束，無法顯示 Stopping");
         }
+        // 全停已經寫下，才交用量的樣子：排乾要等進行中的工作，不等這一份。
+        let usage_app = stopping_app.clone();
+        if std::thread::Builder::new()
+            .name("usage-stopped".into())
+            .spawn(move || publish_usage_after_stop(&usage_app))
+            .is_err()
+        {
+            publish_usage_after_stop(&stopping_app);
+        }
     });
     let on_main = job.app.clone();
     if job
@@ -1430,21 +1439,45 @@ fn dispatch_master_stop_menu(app: &tauri::AppHandle, menu_id: &str) {
         .is_ok();
     if matches!(action, MasterStopAction::Engage) {
         shell.cli_status.cancel();
-        usage_status::discard_in_flight(&shell.usage);
+        void_usage_for_stop(app);
     }
     if !queued {
         finish_master_stop_menu(
             app,
             Err("全停 worker 已經結束，這次按鍵沒有執行".to_string()),
         );
-        return;
     }
-    if matches!(action, MasterStopAction::Engage) {
-        let _ = app.emit(
-            "usage-status-changed",
-            usage_status::read_view(&shell.usage, shell.data_dir.as_deref(), true),
-        );
+}
+
+/// 按下全停，進行中的用量查詢當場作廢。在背景執行緒上做：作廢排在「正在交出結果」
+/// 那一段後面，那一段會寫狀態檔，主執行緒不等它。全停的樣子等全停真的寫下才交
+/// （[`publish_usage_after_stop`]）。
+fn void_usage_for_stop(app: &tauri::AppHandle) {
+    let worker = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("usage-stop".into())
+        .spawn(move || {
+            usage_status::discard_in_flight(&worker.state::<Shell>().usage);
+        });
+    if spawned.is_err() {
+        usage_status::discard_in_flight(&app.state::<Shell>().usage);
     }
+}
+
+/// 全停寫下之後交出用量現在的樣子。設定頁因為這個事件重讀的時候，讀得到全停。
+///
+/// 從背景執行緒送：和先前排進佇列、還沒送到的舊畫面與角色那一句排在同一條佇列，
+/// 排在它們後面。主執行緒上送的事件當場就進畫面，會插到它們前面，全停的樣子先到、
+/// 舊畫面後到。先作廢一次：拿到的世代之後，比它舊的畫面都不會再交。
+fn publish_usage_after_stop(app: &tauri::AppHandle) {
+    let shell = app.state::<Shell>();
+    let generation = usage_status::discard_in_flight(&shell.usage);
+    let view = usage_status::read_view(
+        &shell.usage,
+        shell.data_dir.as_deref(),
+        usage_is_stopped(&shell),
+    );
+    usage_status::publish_current(&shell.usage, generation, &view, publish_usage(app));
 }
 
 #[cfg(test)]
@@ -6263,9 +6296,10 @@ fn usage_is_stopped(shell: &Shell) -> bool {
     )
 }
 
-/// 一趟用量查詢交給畫面的唯一出口。`usage_status::refresh_blocking` 握著 commit
-/// 呼叫它，系統匣全停會排在它後面，所以這裡只送事件：Tauri 從背景執行緒送事件只是
-/// 丟進 event loop，不等主執行緒。
+/// 用量事件的唯一出口。`usage_status` 握著 commit 呼叫它（交結果，或
+/// `publish_current`），作廢會排在它後面，所以這裡只送事件：Tauri 從背景執行緒送事件
+/// 只是丟進 event loop，不等主執行緒。呼叫它的都不在主執行緒上：主執行緒送的事件
+/// 當場進畫面，會插到已經排進佇列的舊畫面前面。
 fn publish_usage(
     app: &tauri::AppHandle,
 ) -> impl FnOnce(&usage_status::UsageStatusView, Option<&usage_status::UsageResetReactionView>) + '_
@@ -6418,8 +6452,9 @@ fn usage_public_status_set(
             publish_usage(&app),
         ));
     }
+    let generation = shell.usage.generation.load(Ordering::Acquire);
     let view = usage_status::read_view(&shell.usage, shell.data_dir.as_deref(), stopped);
-    let _ = app.emit("usage-status-changed", view.clone());
+    usage_status::publish_current(&shell.usage, generation, &view, publish_usage(&app));
     Ok(view)
 }
 

@@ -25,12 +25,22 @@ fn usage_body(name: &str) -> String {
 }
 
 /// 逐行去掉註解、再去掉所有空白，所以行尾是 LF 還是 CRLF 都得到同一串。
+///
+/// 從檔案裡最早的那個 `fn {name}(`／`fn {name}<` 開始，到和那一行縮排相同的 `}`
+/// 為止：`impl` 裡的方法只切到自己的結尾，不會連到同一個 `impl` 後面的方法。
 fn body_in(source: &str, name: &str) -> String {
-    let rest = [format!("fn {name}("), format!("fn {name}<")]
-        .iter()
-        .find_map(|start| source.split_once(start.as_str()).map(|(_, rest)| rest))
+    let (at, start) = [format!("fn {name}("), format!("fn {name}<")]
+        .into_iter()
+        .filter_map(|start| source.find(&start).map(|at| (at, start)))
+        .min_by_key(|(at, _)| *at)
         .unwrap_or_else(|| panic!("找不到 fn {name}"));
-    let (body, _) = rest.split_once("\n}").unwrap();
+    let line = source[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    let indent: String = source[line..at]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let rest = &source[at + start.len()..];
+    let (body, _) = rest.split_once(&format!("\n{indent}}}")).unwrap();
     body.lines()
         .map(|line| line.split("//").next().unwrap())
         .flat_map(str::split_whitespace)
@@ -64,47 +74,74 @@ fn tray_enqueues_stop_before_anything_that_can_wait() {
         .collect();
     assert_eq!(sends.len(), 1);
     let send = sends[0].0;
-    let later: Vec<_> = ["usage_status::", "shell.cli_status."]
-        .into_iter()
-        .flat_map(|call| dispatch.match_indices(call))
-        .collect();
-    assert!(later.len() >= 3, "{later:?}");
-    for (at, call) in later {
+    for call in ["shell.cli_status.cancel()", "void_usage_for_stop(app)"] {
+        let at = dispatch.find(call).unwrap_or_else(|| panic!("{call}"));
         assert!(send < at, "{call} 排在全停前面");
     }
-    // 會等的都不能出現在系統匣這條路上：等連線的兩支，和握著鎖寫設定的存檔。
-    for call in WAITS_ON_TRANSPORT
-        .into_iter()
-        .chain(["usage_status::save_in_order("])
-    {
+    // 系統匣這條路（主執行緒）不碰用量：作廢要等交結果那一段，讀畫面要讀檔，主執行緒
+    // 送的事件又會插到佇列裡的舊畫面前面。等連線和存檔更不行。
+    for call in ["usage_status::", ".emit("] {
         assert!(!dispatch.contains(call), "{call}");
     }
-    for call in [
-        "shell.cli_status.cancel()",
-        "usage_status::discard_in_flight(",
-        "usage_status::read_view(",
-    ] {
-        assert!(dispatch.contains(call), "{call}");
+    // 作廢在背景執行緒上做；開不了執行緒才當場作廢。這一步不交畫面。
+    let void = body("void_usage_for_stop");
+    let spawn = void.find(".spawn(move||{").unwrap();
+    let discards: Vec<_> = void
+        .match_indices("usage_status::discard_in_flight(")
+        .map(|(at, _)| at)
+        .collect();
+    let fallback = void.find("ifspawned.is_err(){").unwrap();
+    assert_eq!(discards.len(), 2, "{void}");
+    assert!(spawn < discards[0] && discards[0] < fallback && fallback < discards[1]);
+    for call in ["read_view(", "publish", ".emit("] {
+        assert!(!void.contains(call), "{call}");
     }
-    // 作廢只排在「正在交出結果」那一段後面，不碰連線握著的那把，也不碰存檔和排隊的鎖。
+    // 全停寫下之後（pending observer）才交全停的樣子，也在背景執行緒上。
+    let job = body("run_master_stop_job");
+    let (observer, _) = job
+        .split_once("set_master_stop_with_observer(job.data_dir.as_deref(),job.action,move||{")
+        .map(|(_, rest)| rest.split_once("});").unwrap())
+        .unwrap();
+    assert!(
+        observer.contains(".spawn(move||publish_usage_after_stop(&usage_app)).is_err(){publish_usage_after_stop(&stopping_app);}"),
+        "{observer}"
+    );
+    let after = body("publish_usage_after_stop");
+    let steps = [
+        after.find("letgeneration=usage_status::discard_in_flight(").unwrap(),
+        after.find("usage_status::read_view(&shell.usage,shell.data_dir.as_deref(),usage_is_stopped(&shell),)").unwrap(),
+        after.find("usage_status::publish_current(&shell.usage,generation,&view,publish_usage(app))").unwrap(),
+    ];
+    assert!(steps.is_sorted(), "{after}");
+    // 作廢只排在「正在交出結果」那一段後面，不碰連線握著的那把，也不碰存檔和排隊的鎖；
+    // 拿到鎖之後才讓世代前進。
     let discard = usage_body("discard_in_flight");
     assert_eq!(discard.matches(".lock()").count(), 1, "{discard}");
-    assert!(discard.contains("runtime.commit.lock()"), "{discard}");
+    let lock = discard.find("runtime.commit.lock()").unwrap();
+    assert!(
+        lock < discard.find("advance_generation(").unwrap(),
+        "{discard}"
+    );
     let waiting = usage_body("wait_for_transport");
     assert!(waiting.contains(".transition") && waiting.contains(".lock()"));
 }
 
 /// 一趟查詢的結果（狀態檔、畫面、角色那一句）只在 commit 裡交出去，作廢也排同一把鎖。
-/// 交出去那一段只存一個小檔、送兩個事件：不連線、不掃本機用量目錄，系統匣全停才
-/// 不會排在一次查詢後面。結果和鎖的先後由桌面 crate 自己的測試量；這裡守的是三個
-/// 呼叫端都從同一個出口送，而且那個出口真的在鎖裡被呼叫。
+/// 交出去那一段只存一個小檔、送兩個事件：不連線、不掃本機用量目錄，作廢才不會排在
+/// 一次查詢後面。結果和鎖的先後由桌面 crate 自己的測試量；這裡守的是每一份用量畫面
+/// 都從同一個出口送，而且那個出口真的在鎖裡、問過世代之後才被呼叫。
 #[test]
 fn a_usage_result_goes_out_only_inside_the_hand_over_lock() {
     let commit = usage_body("commit");
     let lock = commit.find("letcommit=runtime.commit.lock()").unwrap();
+    // 世代在鎖裡讀：先讀再拿鎖，作廢就插得進兩步中間。
+    let load = commit.find("runtime.generation.load(").unwrap();
     let check = commit.find("!=expected_generation{returnNone;}").unwrap();
+    let boundary = commit
+        .find("letboundary=self.held._admit.boundary()?;")
+        .unwrap();
     let save = commit.find("store.save(dir)").unwrap();
-    assert!(lock < check && check < save, "{commit}");
+    assert!([lock, load, check, boundary, save].is_sorted(), "{commit}");
     assert_eq!(
         commit.matches("!=expected_generation").count(),
         1,
@@ -128,42 +165,65 @@ fn a_usage_result_goes_out_only_inside_the_hand_over_lock() {
         .split_once("struct Committed<'a> {")
         .unwrap();
     let (committed, _) = committed.split_once("\n}").unwrap();
-    assert!(
-        committed.contains("_commit: MutexGuard<'a, ()>,"),
-        "{committed}"
-    );
-    assert!(committed.contains("_held: Held<'a>,"), "{committed}");
+    for field in [
+        "_boundary: sister_hands::master_stop::ActivityBoundary,",
+        "_commit: MutexGuard<'a, ()>,",
+        "_held: Held<'a>,",
+    ] {
+        assert!(committed.contains(field), "{committed}");
+    }
+    // 三條路各交一次：結果在 commit 交回來的鎖裡交，其他兩條走 `publish_current`。
     let refresh = usage_body("refresh_blocking");
-    assert!(
-        refresh.contains(
-            "Some(committed)=>{publish(&committed.view,committed.reaction.as_ref());committed.view}"
-        ),
-        "{refresh}"
-    );
+    for branch in [
+        "Queried::Answered(view)=>{publish_current(runtime,expected_generation,&view,publish);returnview;}",
+        "Some(committed)=>{publish(&committed.view,committed.reaction.as_ref());committed.view}",
+        "None=>{letview=view_after_invalidation(runtime,data_dir,stopped,expected_generation);publish_current(runtime,expected_generation,&view,publish);view}",
+    ] {
+        assert!(refresh.contains(branch), "{refresh}");
+    }
+    assert_eq!(refresh.matches("publish(").count(), 1, "{refresh}");
     assert!(!refresh.contains(".commit.lock()"));
     assert!(!usage_body("query").contains(".commit"));
+    let current = usage_body("publish_current");
+    let steps = [
+        current.find("let_commit=runtime.commit.lock()").unwrap(),
+        current
+            .find("ifruntime.generation.load(Ordering::Acquire)!=generation{returnfalse;}")
+            .unwrap(),
+        current.find("publish(view,None);").unwrap(),
+    ];
+    assert!(steps.is_sorted(), "{current}");
 
-    // main.rs：角色那一句只從 `publish_usage` 送，三個呼叫端都把它交給 refresh_blocking。
+    // main.rs：用量事件只從 `publish_usage` 送，而每一次用到它，都是交給
+    // refresh_blocking 或 publish_current。
     let publish = body("publish_usage");
     for event in ["\"usage-status-changed\"", "\"usage-reset-reaction\""] {
         assert!(publish.contains(event), "{event}");
+        assert_eq!(MAIN.matches(event).count(), 1, "{event}");
     }
-    assert_eq!(MAIN.matches("\"usage-reset-reaction\"").count(), 1);
     let main = normalized(MAIN);
-    let calls: Vec<_> = main
-        .split("usage_status::refresh_blocking(")
-        .skip(1)
-        .map(|call| call.split_once(");").unwrap().0)
-        .collect();
-    assert_eq!(calls.len(), 3, "{calls:?}");
-    for call in calls {
-        assert!(call.contains("publish_usage(&"), "{call}");
+    let handed: Vec<_> = [
+        "usage_status::refresh_blocking(",
+        "usage_status::publish_current(",
+    ]
+    .into_iter()
+    .flat_map(|call| main.split(call).skip(1))
+    .map(|call| call.split_once(");").unwrap().0)
+    .collect();
+    let refreshes = main.matches("usage_status::refresh_blocking(").count();
+    assert_eq!(refreshes, 3, "{handed:?}");
+    // 真的掃到了：三個查詢、存檔的另一條、全停之後那一份。
+    assert_eq!(handed.len(), 5, "{handed:?}");
+    for call in &handed {
+        assert_eq!(call.matches("publish_usage(").count(), 1, "{call}");
     }
+    let uses = main.matches("publish_usage(").count() - main.matches("fn publish_usage(").count();
+    assert_eq!(uses, handed.len());
 }
 
-/// `publish_usage` 在 commit 裡送事件，系統匣全停（主執行緒）會等那把鎖。Tauri 從
-/// 背景執行緒送事件只是丟進 event loop；開了 `tracing` feature，`eval` 改成等主執行緒
-/// 回話，兩邊就互等。要開它，先把事件移出鎖外。
+/// `publish_usage` 在 commit 裡送事件。Tauri 從背景執行緒送事件只是丟進 event loop；
+/// 開了 `tracing` feature，`eval` 改成等主執行緒回話：commit 會握到主執行緒有空，主執行緒
+/// 上等 commit 的那一條（開不了執行緒時的作廢）就和它互等。要開它，先把事件移出鎖外。
 #[test]
 fn tauri_events_from_a_worker_do_not_wait_for_the_main_thread() {
     let lock = normalized(DESKTOP_LOCK);
@@ -207,13 +267,20 @@ fn a_usage_settings_save_writes_in_order_then_waits_before_it_answers() {
         "ifsaved==usage_status::Saved::Superseded{returnOk(usage_status::read_view(",
     );
     let wait = once(&save, "usage_status::wait_for_transport(");
-    let branch = once(&save, "ifenabled.get()&&!stopped{");
-    let capture = once(&save, "shell.usage.generation.load(");
+    let branch = once(
+        &save,
+        "ifenabled.get()&&!stopped{letgeneration=shell.usage.generation.load(",
+    );
     let refresh = once(&save, "usage_status::refresh_blocking(");
+    let closed = once(
+        &save,
+        "letgeneration=shell.usage.generation.load(Ordering::Acquire);letview=usage_status::read_view(&shell.usage,shell.data_dir.as_deref(),stopped);usage_status::publish_current(&shell.usage,generation,&view,publish_usage(&app));Ok(view)",
+    );
     // 設定在排到之後才寫；沒寫的那一筆不等連線就回去；等完連線才分「開著」和「關了」
-    // 兩條路，所以關掉的那一條也等；等完才抄下自己那一趟的世代。
+    // 兩條路，所以關掉的那一條也等；兩條都等完才抄下自己那一趟的世代，關掉的那一條
+    // 讀完畫面在鎖裡交。
     let steps = [
-        ordered, write, written, superseded, wait, branch, capture, refresh,
+        ordered, write, written, superseded, wait, branch, refresh, closed,
     ];
     assert!(steps.is_sorted(), "{steps:?}");
     // 作廢只從 `save_in_order` 走。command 在等完之後自己再作廢一次的話，被作廢的是
@@ -265,8 +332,11 @@ fn an_invalidated_usage_query_asks_the_stop_state_again_before_it_answers() {
             continue;
         }
         let (_, answer) = rest.split_once("returnQueried::Answered(").unwrap();
+        // rustfmt 拆行時會補一個結尾逗號，所以只比到最後一個引數。
         assert!(
-            answer.starts_with("view_after_invalidation(runtime,data_dir,stopped)"),
+            answer.starts_with(
+                "view_after_invalidation(runtime,data_dir,stopped,expected_generation"
+            ),
             "{}",
             answer.chars().take(80).collect::<String>()
         );
@@ -279,14 +349,14 @@ fn an_invalidated_usage_query_asks_the_stop_state_again_before_it_answers() {
     let (_, invalidated) = refresh.split_once("None=>{").unwrap();
     assert!(
         invalidated.starts_with(
-            "letview=view_after_invalidation(runtime,data_dir,stopped);publish(&view,None);view}"
+            "letview=view_after_invalidation(runtime,data_dir,stopped,expected_generation);"
         ),
         "{invalidated}"
     );
     let view = usage_body("view_after_invalidation");
     for step in [
         "stopped||data_dir.is_some_and(sister_hands::master_stop::is_stopped)",
-        "read_view(runtime,data_dir,stopped)",
+        "voided(read_view(runtime,data_dir,stopped),expected_generation)",
     ] {
         assert!(view.contains(step), "{step}");
     }
@@ -303,7 +373,11 @@ fn a_crlf_checkout_is_read_the_same_as_an_lf_one() {
         (USAGE, "wait_for_transport"),
         (USAGE, "query"),
         (USAGE, "commit"),
+        (USAGE, "publish_current"),
         (MAIN, "publish_usage"),
+        (MAIN, "void_usage_for_stop"),
+        (MAIN, "publish_usage_after_stop"),
+        (MAIN, "run_master_stop_job"),
     ] {
         let lf = normalized(source);
         let crlf = lf.replace('\n', "\r\n");

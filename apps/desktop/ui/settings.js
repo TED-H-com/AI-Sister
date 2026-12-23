@@ -1947,6 +1947,9 @@ async function openAzureConsent(event) {
 }
 
 let usageStatus = null;
+// 畫過的用量畫面裡最新的世代。原生端每作廢一次就前進一代；被作廢的那一趟交回的畫面
+// 標著它開始時的世代。
+let usageGenerationShown = -1;
 
 function formatUtcStamp(ms) {
   if (typeof ms !== "number" || !Number.isFinite(ms)) return "";
@@ -1986,6 +1989,12 @@ function hasPreviousBoard(raw) {
 // 開頁、事件和補讀只是讀回存著的看板，那一份可能剛被存檔或背景查詢查過。
 function paintUsage(raw, actionError = "", { answersQuery = false } = {}) {
   if (!el.usageState) return;
+  // 比畫過的那一份舊就不畫：較新的樣子（全停、剛存的設定）已經在卡上，蓋回去會把它
+  // 畫回舊的。同一代照畫。
+  if (Number.isSafeInteger(raw?.generation)) {
+    if (raw.generation < usageGenerationShown) return;
+    usageGenerationShown = raw.generation;
+  }
   usageStatus = raw;
   if (el.usageEndpoint) {
     el.usageEndpoint.textContent = raw?.endpoint || "https://limitreset.net/api/v1/status";
@@ -2143,6 +2152,11 @@ let usageAnswered = 0;
 let usageSavesUnsettled = 0;
 // 存檔途中略過的重畫；最後一筆存檔回來後補讀一次。
 let usageReadOwed = false;
+// 還沒回來的重新查詢筆數。
+let usageQueriesUnsettled = 0;
+// 存檔或重新查詢途中收到的事件裡，最後交來的那一份畫面。都回來之後卡上就是這一份
+// 的話不補讀。
+let usageEchoOwed = null;
 // 卡上現在那句「用量設定沒有存好：…」，沒有就是空字串。
 let usageSaveFailure = "";
 
@@ -2164,6 +2178,29 @@ function usageReadMayPaint(mark) {
   }
   // 否則卡上已經是最新那筆存檔自己的回覆。
   return false;
+}
+
+// 原生端把同一份畫面同時當事件和回答交出來，序列化出來一字不差。
+function sameUsageView(a, b) {
+  return (
+    Number.isSafeInteger(a?.generation) &&
+    Number.isSafeInteger(b?.generation) &&
+    JSON.stringify(a) === JSON.stringify(b)
+  );
+}
+
+// 存檔和重新查詢都回來之後，補讀欠下的那一次。欠的只是事件、而最後那個事件交的
+// 正是卡上這一份（他剛才那一下自己的回聲）的話不讀：重讀只會把回答換成「上次查到」
+// 那一句。
+function settleUsageReads() {
+  if (usageSavesUnsettled > 0 || usageQueriesUnsettled > 0) return;
+  const owed = usageReadOwed;
+  const echo = usageEchoOwed;
+  usageReadOwed = false;
+  usageEchoOwed = null;
+  if (owed || (echo !== null && !sameUsageView(echo, usageStatus))) {
+    void refreshUsage(usageSaveFailure);
+  }
 }
 
 // `actionError` 是補讀時要留在卡上的那句「沒有存好」。
@@ -2230,16 +2267,14 @@ async function setUsageConfig(event) {
     }
   } finally {
     usageSavesUnsettled--;
-    if (usageSavesUnsettled === 0 && usageReadOwed) {
-      usageReadOwed = false;
-      void refreshUsage(usageSaveFailure);
-    }
+    settleUsageReads();
   }
 }
 
 async function refreshUsageBoard(event) {
   if (!isTrustedUserAction(event) || invoke === null) return;
   const mark = usageReadMark();
+  usageQueriesUnsettled++;
   try {
     const raw = await invoke("usage_public_status_refresh");
     if (!usageReadMayPaint(mark)) return;
@@ -2249,6 +2284,9 @@ async function refreshUsageBoard(event) {
     if (!usageReadMayPaint(mark)) return;
     usageSaveFailure = "";
     paintUsage(usageStatus, `公開看板沒有查到：${String(err?.message ?? err)}`);
+  } finally {
+    usageQueriesUnsettled--;
+    settleUsageReads();
   }
 }
 
@@ -3311,12 +3349,18 @@ el.usageReaction?.addEventListener("change", (event) => void setUsageConfig(even
 el.usageLocalDir?.addEventListener("change", (event) => void setUsageConfig(event));
 el.usageRefresh?.addEventListener("click", (event) => void refreshUsageBoard(event));
 globalThis.__TAURI__?.event
-  ?.listen?.("usage-status-changed", () => {
-    // 存檔途中原生端也會送這個事件；這時讀回來的可能比他的選擇舊，等存檔都回來再補讀。
-    if (usageSavesUnsettled > 0) {
-      usageReadOwed = true;
+  ?.listen?.("usage-status-changed", (event) => {
+    // 不叫 `view`：check-combo-is-readable.py 把 settings.js 裡的 `view` 留給熱鍵那一份。
+    const arrived = event?.payload ?? null;
+    // 存檔途中原生端也會送這個事件；這時讀回來的可能比他的選擇舊。重新查詢途中送的
+    // 多半是那一趟自己的結果，回答隨後就到。都等回來再決定要不要補讀。
+    if (usageSavesUnsettled > 0 || usageQueriesUnsettled > 0) {
+      if (Number.isSafeInteger(arrived?.generation) && !usageReadOwed) usageEchoOwed = arrived;
+      else usageReadOwed = true;
       return;
     }
+    // 卡上已經是這一份：他剛才那一下自己的回聲，比回答晚到。
+    if (sameUsageView(arrived, usageStatus)) return;
     void refreshUsage();
   })
   ?.catch?.(() => {});
