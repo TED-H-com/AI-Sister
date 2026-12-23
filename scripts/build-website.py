@@ -10,6 +10,7 @@ import pathlib
 import re
 import shutil
 import tomllib
+from html.parser import HTMLParser
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -26,8 +27,7 @@ TOKENS = {
     "__WINDOWS_DOWNLOAD_URL__",
     "__LINUX_DOWNLOAD_URL__",
 }
-# 頁面裡的 href／src。有 scheme 的（https:、mailto:）和 // 開頭的不是這個網站的檔案。
-REFERENCE = re.compile(r'(?<![\w-])(?:href|src)="([^"]*)"')
+# 有 scheme 的（https:、mailto:）和 // 開頭的不是這個網站的檔案。
 EXTERNAL = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//)", re.IGNORECASE)
 
 
@@ -58,11 +58,30 @@ def check_source_allowlist(source: pathlib.Path) -> None:
         )
 
 
+class PageReferences(HTMLParser):
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.references: list[tuple[str, str]] = []
+        self.ids: set[str] = set()
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        for name, value in attrs:
+            if name in ("href", "src"):
+                self.references.append((name, value or ""))
+            elif name == "id" and value:
+                self.ids.add(value)
+
+
 def check_references(destination: pathlib.Path, page: str, pages: dict[str, str]) -> None:
     """本機檔案必須在 output 裡，HTML 錨點必須出現在目標頁。"""
     root = destination.resolve()
     base = (root / page).parent
-    for target in REFERENCE.findall(pages[page]):
+    parsed = {page: PageReferences(pages[page])}
+    for attribute, target in parsed[page].references:
+        if not target.strip():
+            raise ValueError(f"website {page} 有一個 {attribute} 是空的")
         if EXTERNAL.match(target):
             continue
         path, _, fragment = target.partition("#")
@@ -74,9 +93,11 @@ def check_references(destination: pathlib.Path, page: str, pages: dict[str, str]
             raise ValueError(f"website {page} 指向 output 裡沒有的檔案：{target}")
 
         name = resolved.relative_to(root).as_posix()
-        if fragment and name in pages and not re.search(
-            rf'(?<![\w-])id="{re.escape(fragment)}"', pages[name]
-        ):
+        if not fragment or name not in pages:
+            continue
+        if name not in parsed:
+            parsed[name] = PageReferences(pages[name])
+        if fragment not in parsed[name].ids:
             if name == page:
                 raise ValueError(f"website {page} 的 #{fragment} 在同一頁找不到 id")
             raise ValueError(f"website {page} 找不到 {name}#{fragment}")

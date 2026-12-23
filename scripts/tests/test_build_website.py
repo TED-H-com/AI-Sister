@@ -251,6 +251,44 @@ class WebsiteBuildTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"en/index.html.*index.html#privacy"):
                 MODULE.build(pathlib.Path(raw) / "invalid", source=source)
 
+    def check_references(self, en: str, zh: str = "") -> None:
+        pages = {"en/index.html": en, "index.html": zh}
+        with tempfile.TemporaryDirectory() as raw:
+            output = pathlib.Path(raw)
+            (output / "en").mkdir()
+            for name, html in pages.items():
+                (output / name).write_text(html, encoding="utf-8")
+            MODULE.check_references(output, "en/index.html", pages)
+
+    def test_empty_src_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, r"en/index\.html.*src.*空"):
+            self.check_references('<img src="">')
+
+    def test_empty_href_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, r"en/index\.html.*href.*空"):
+            self.check_references('<a href="">連結</a>')
+
+    def test_same_page_fragment_is_accepted(self) -> None:
+        self.check_references('<a href="#privacy">隱私</a><section id="privacy"></section>')
+
+    def test_commented_id_cannot_satisfy_a_link(self) -> None:
+        with self.assertRaisesRegex(ValueError, r"en/index\.html.*index\.html#privacy"):
+            self.check_references(
+                '<a href="../#privacy">隱私</a>', '<!-- <section id="privacy"> -->'
+            )
+
+    def test_commented_references_are_ignored(self) -> None:
+        self.check_references('<!-- <a href="#missing"><img src="missing.webp"></a> -->')
+
+    def test_single_quoted_attributes_are_checked(self) -> None:
+        self.check_references(
+            '<a href="../#privacy">隱私</a>', "<section id='privacy'></section>"
+        )
+        with self.assertRaisesRegex(ValueError, r"#missing 在同一頁找不到 id"):
+            self.check_references("<a href='#missing'>連結</a>")
+        with self.assertRaisesRegex(ValueError, r"output 裡沒有的檔案：missing\.webp"):
+            self.check_references("<img src='missing.webp' />")
+
     def test_existing_output_is_never_overwritten(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             output = pathlib.Path(directory) / "site"
