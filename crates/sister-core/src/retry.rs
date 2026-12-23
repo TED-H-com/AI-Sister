@@ -14,7 +14,7 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
-    /// 換上新的設定檔：最多多等 0.2 秒。
+    /// 存設定檔時打開原檔、換上新檔這兩步，各自最多多等 0.2 秒。
     pub(crate) const REPLACE: Self = Self::new(11, Duration::from_millis(20));
     /// 行程剛被終止之後刪它的工作目錄：最多多等 1 秒。
     pub(crate) const REMOVE_WORKSPACE: Self = Self::new(41, Duration::from_millis(25));
@@ -37,14 +37,24 @@ pub(crate) fn sharing_violation(error: &io::Error) -> bool {
 pub(crate) fn briefly<T>(
     budget: Budget,
     transient: fn(&io::Error) -> bool,
+    operation: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    briefly_pausing(budget, transient, operation, std::thread::sleep)
+}
+
+/// 同上，停頓交給呼叫端：測試用它記下實際停了幾次、各多久。
+fn briefly_pausing<T>(
+    budget: Budget,
+    transient: fn(&io::Error) -> bool,
     mut operation: impl FnMut() -> io::Result<T>,
+    mut pause: impl FnMut(Duration),
 ) -> io::Result<T> {
     let mut attempt = 1;
     loop {
         match operation() {
             Err(error) if attempt < budget.attempts && transient(&error) => {
                 attempt += 1;
-                std::thread::sleep(budget.pause);
+                pause(budget.pause);
             }
             result => return result,
         }
@@ -78,11 +88,15 @@ mod tests {
         assert_eq!(calls, 3);
     }
 
+    /// 三次各回不同的錯誤碼；交回來的是最後一次的那個，不是第一次的。
     #[test]
     fn the_last_error_comes_back_once_the_budget_is_spent() {
-        let (result, calls) = run(9, 32, held_by_another_process);
-        assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
-        assert_eq!(calls, 3);
+        let mut codes = [5, 32, 145].into_iter();
+        let result: io::Result<()> = briefly(THREE_TRIES, held_by_another_process, || {
+            Err(io::Error::from_raw_os_error(codes.next().unwrap()))
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(145));
+        assert_eq!(codes.next(), None);
     }
 
     #[test]
@@ -110,14 +124,42 @@ mod tests {
         }
     }
 
+    /// 一直被別人握著：把正式的預算跑到底，記下每一次實際要求的停頓。
     #[test]
-    fn the_production_budgets_stay_bounded() {
+    fn a_spent_production_budget_has_waited_exactly_its_stated_limit() {
         for (budget, limit) in [
             (Budget::REPLACE, Duration::from_millis(200)),
             (Budget::REMOVE_WORKSPACE, Duration::from_secs(1)),
         ] {
-            assert!(budget.attempts > 1);
-            assert_eq!(budget.pause * (budget.attempts - 1), limit);
+            let mut calls = 0u32;
+            let mut pauses = Vec::new();
+            let result: io::Result<()> = briefly_pausing(
+                budget,
+                held_by_another_process,
+                || {
+                    calls += 1;
+                    Err(io::Error::from_raw_os_error(32))
+                },
+                |pause| pauses.push(pause),
+            );
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
+            assert!(calls > 1, "{budget:?}");
+            // 最後一次失敗之後不再停。
+            assert_eq!(pauses.len() as u32, calls - 1, "{budget:?}");
+            assert_eq!(pauses.iter().sum::<Duration>(), limit, "{budget:?}");
         }
+    }
+
+    /// 停頓是真的睡，不是只數次數。只驗下界，而且兩次停頓只要求一次的長度：
+    /// 慢的機器只會等更久，計時器粗的機器單次可能略短。
+    #[test]
+    fn the_pause_between_attempts_really_waits() {
+        let pause = Duration::from_millis(40);
+        let started = std::time::Instant::now();
+        let result: io::Result<()> = briefly(Budget::new(3, pause), sharing_violation, || {
+            Err(io::Error::from_raw_os_error(32))
+        });
+        assert!(result.is_err());
+        assert!(started.elapsed() >= pause, "{:?}", started.elapsed());
     }
 }
