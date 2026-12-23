@@ -3,6 +3,7 @@ param([Parameter(Mandatory=$true)][string]$StateDir)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework
 . (Join-Path $PSScriptRoot 'uia-backdrop.ps1')
+. (Join-Path $PSScriptRoot 'uia-request.ps1')
 $backdrop = New-SisterUiaBackdrop
 
 $window = New-Object System.Windows.Window
@@ -71,9 +72,8 @@ $timer.Add_Tick({
             $window.Close()
             return
         }
-        $path = Join-Path $StateDir 'request'
-        if (-not [IO.File]::Exists($path)) { return }
-        $mode = [IO.File]::ReadAllText($path)
+        $mode = Read-SisterUiaRequest $StateDir
+        if (-not $mode) { return }
         if ($mode -ne $script:pending -and $mode -ne $script:last) {
             switch ($mode) {
                 'stop' { $timer.Stop(); $window.Close(); return }

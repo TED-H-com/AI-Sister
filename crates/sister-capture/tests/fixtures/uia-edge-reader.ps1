@@ -326,6 +326,7 @@ $script:SisterPdfTopSince = $null
 $browser = $null
 $backdrop = $null
 . (Join-Path $PSScriptRoot 'uia-backdrop.ps1')
+. (Join-Path $PSScriptRoot 'uia-request.ps1')
 try {
     $backdrop = New-SisterUiaBackdrop
     $edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
@@ -398,8 +399,7 @@ window.addEventListener('keydown', event => {
         [System.Windows.Forms.Application]::DoEvents()
         $browser.Refresh()
         if ($browser.HasExited) { throw 'Owned Edge process exited before the test completed' }
-        $request = Join-Path $StateDir 'request'
-        $mode = if (Test-Path $request) { [IO.File]::ReadAllText($request) } else { '' }
+        $mode = Read-SisterUiaRequest $StateDir
         if ($mode -eq 'stop') { break }
         $hwnd = $browser.MainWindowHandle
         if ($hwnd -eq [IntPtr]::Zero) {
