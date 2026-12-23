@@ -625,13 +625,19 @@ mod detached_pipe_holders {
     }
 
     fn stat_of(pid: i32) -> Option<(i32, StartTime)> {
-        parse_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+        parse_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)
     }
 
     /// `/proc/<pid>/stat` 是 `pid (comm) state ppid …`；comm 可以含空白與括號，
     /// 所以從最後一個 `)` 之後切。回傳 ppid 與 starttime（整行的第 4 與第 22 欄）。
-    pub(super) fn parse_stat(stat: &str) -> Option<(i32, StartTime)> {
-        let mut after_comm = stat[stat.rfind(')')? + 1..].split_ascii_whitespace();
+    ///
+    /// 整行按位元組讀：comm 是執行檔名的前 15 個位元組，中文檔名會被切在一個字的
+    /// 中間，那一行就不是合法的 UTF-8。`)` 之後只有數字與空白。
+    pub(super) fn parse_stat(stat: &[u8]) -> Option<(i32, StartTime)> {
+        let after_comm = &stat[stat.iter().rposition(|&byte| byte == b')')? + 1..];
+        let mut after_comm = std::str::from_utf8(after_comm)
+            .ok()?
+            .split_ascii_whitespace();
         let parent = after_comm.nth(1)?.parse().ok()?;
         let started = after_comm.nth(17)?.parse().ok()?;
         Some((parent, StartTime(started)))
@@ -3028,7 +3034,7 @@ while not (root/'release').exists():
         let ready = dir.join("ready");
         let watched = dir.clone();
         let observer = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(if cancel { 20 } else { 5 });
             while !ready.exists() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -3051,7 +3057,8 @@ while not (root/'release').exists():
                 dir.display().to_string(),
                 keep.into(),
             ],
-            Duration::from_secs(2),
+            // 取消的那幾趟由取消收尾；逾時放寬，慢的機器才不會先撞到它。
+            Duration::from_secs(if cancel { 30 } else { 2 }),
             &cancellation,
         );
         observer.join().unwrap();
@@ -3262,14 +3269,19 @@ print('alive', flush=True)
                 "4242 ({name}) S {parent} 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 {started} 21 22"
             )
         };
-        let (parent, early) = parse_stat(&line("a) R 1 (b c", 77, 5_000)).unwrap();
+        let (parent, early) = parse_stat(line("a) R 1 (b c", 77, 5_000).as_bytes()).unwrap();
         assert_eq!(parent, 77);
-        let (_, same) = parse_stat(&line("x", 1, 5_000)).unwrap();
-        let (_, late) = parse_stat(&line("x", 1, 5_001)).unwrap();
+        let (_, same) = parse_stat(line("x", 1, 5_000).as_bytes()).unwrap();
+        let (_, late) = parse_stat(line("x", 1, 5_001).as_bytes()).unwrap();
         assert_eq!(early, same);
         assert!(early < late);
-        assert_eq!(parse_stat("4242 (cut short) S 1 2 3"), None);
-        assert_eq!(parse_stat("no closing parenthesis"), None);
+        assert_eq!(parse_stat(b"4242 (cut short) S 1 2 3"), None);
+        assert_eq!(parse_stat(b"no closing parenthesis"), None);
+        // 名字被切在一個字的中間：整行不是合法 UTF-8，後面的欄位照樣讀得到。
+        let mut cut = b"4242 (\xe6\x88".to_vec();
+        cut.extend_from_slice(&line("", 77, 5_000).as_bytes()[6..]);
+        assert!(std::str::from_utf8(&cut).is_err());
+        assert_eq!(parse_stat(&cut), Some((77, early)));
 
         // 同一個 tick 生出來的行程仍可能是它的；更早的不可能。
         assert!(could_descend(Some(same), Some(early)));
@@ -3280,13 +3292,42 @@ print('alive', flush=True)
 
         // 真的 `/proc`：自己的 parent 對得上，子行程不會比自己早。
         let me = std::process::id() as i32;
-        let stat = std::fs::read_to_string(format!("/proc/{me}/stat")).unwrap();
+        let stat = std::fs::read(format!("/proc/{me}/stat")).unwrap();
         let (parent, _) = parse_stat(&stat).unwrap();
         assert_eq!(parent as u32, std::os::unix::process::parent_id());
         let mut child = Command::new("true").spawn().unwrap();
         let child_started = started_at(child.id() as i32);
         child.wait().unwrap();
         assert!(could_descend(child_started, started_at(me)));
+    }
+
+    /// 檔名取中文的包裝腳本：核心只留檔名的前 15 個位元組，剛好切在一個字的中間。
+    /// 它的啟動時刻讀不到的話，這一趟留下的行程就一個都不會收。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_name_cut_inside_a_character_still_gives_its_start_time() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("sister-stat-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("我的agent腳本");
+        // 內建的 read 讓 shell 自己等在 stdin 上，名字不會被換成別的程式。
+        std::fs::write(&script, "#!/bin/sh\nread line\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut child = Command::new(&script).stdin(Stdio::piped()).spawn().unwrap();
+        let pid = child.id() as i32;
+        let raw = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+        let started = detached_pipe_holders::started_at(pid);
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            std::str::from_utf8(&raw).is_err(),
+            "前提不成立：這一行是合法的 UTF-8：{}",
+            String::from_utf8_lossy(&raw)
+        );
+        assert!(started.is_some(), "{}", String::from_utf8_lossy(&raw));
     }
 
     #[test]
