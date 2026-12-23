@@ -2125,7 +2125,26 @@ function paintUsage(raw, actionError = "") {
   el.usageBoard.textContent = rows.join("\n");
 }
 
-async function refreshUsage() {
+// 原生端不在主執行緒上處理這個指令，重疊的兩次存檔可能倒過來落地。
+// 所以一次只送一筆，前一筆回來（成功或失敗）才送下一筆，照他改的順序。
+let usageSaving = Promise.resolve();
+// 回來時已經有更新的一筆排在後面，就不重畫：控制項要留著他最後選的樣子。
+let usageRevision = 0;
+// 還沒回來的存檔筆數。
+let usageSavesUnsettled = 0;
+// 存檔途中略過的重讀；最後一筆存檔回來後補讀一次。
+let usageReadOwed = false;
+
+// 有存檔還沒回來時，這一次重畫先不做：重畫會把較舊的值放回控制項，他下一下就帶著
+// 那個值送出去。記下欠一次重讀。
+function usageRepaintWaits() {
+  if (usageSavesUnsettled === 0) return false;
+  usageReadOwed = true;
+  return true;
+}
+
+// `actionError` 是補讀時要留在卡上的那句「沒有存好」。
+async function refreshUsage(actionError = "") {
   if (!el.usageSection) return null;
   if (invoke === null) {
     paintUsage(null, "這一頁不在 AI-Sister desktop 裡，沒有讀取用量。");
@@ -2133,9 +2152,11 @@ async function refreshUsage() {
   }
   try {
     const raw = await invoke("usage_status_read");
-    paintUsage(raw);
+    if (usageRepaintWaits()) return null;
+    paintUsage(raw, actionError);
     return raw;
   } catch (err) {
+    if (usageRepaintWaits()) return null;
     paintUsage(null, `問不到用量狀態：${String(err?.message ?? err)}`);
     return null;
   }
@@ -2143,31 +2164,55 @@ async function refreshUsage() {
 
 async function setUsageConfig(event) {
   if (!isTrustedUserAction(event) || invoke === null) return;
-  try {
-    const raw = await invoke("usage_public_status_set", {
-      enabled: el.usagePublicEnabled?.checked === true,
-      reactionEnabled: el.usageReaction?.checked === true,
-      localSessionsEnabled: el.usageLocalEnabled?.checked === true,
-      localSessionsDir: el.usageLocalDir?.value ?? "",
-    });
+  const revision = ++usageRevision;
+  usageSavesUnsettled++;
+  const request = {
+    enabled: el.usagePublicEnabled?.checked === true,
+    reactionEnabled: el.usageReaction?.checked === true,
+    localSessionsEnabled: el.usageLocalEnabled?.checked === true,
+    localSessionsDir: el.usageLocalDir?.value ?? "",
+  };
+  const saved = usageSaving.then(async () => {
+    let failure = "";
     try {
-      paintUsage(raw);
-    } catch {
-      // 設定已經存好。重畫失敗不改口成沒有存好。
-      // 畫面會停在重畫寫到一半的樣子——這裡修不了那件事（painter 是同步的，
-      // 再呼叫一次會丟在同一行）。這裡只負責不要說謊。
+      const raw = await invoke("usage_public_status_set", request);
+      if (revision !== usageRevision) {
+        // 只記下存好的樣子，之後畫錯誤時從真正存下的開始。
+        usageStatus = raw;
+        return;
+      }
+      try {
+        paintUsage(raw);
+      } catch {
+        // 設定已經存好。重畫失敗不改口成沒有存好。
+        // 畫面會停在重畫寫到一半的樣子——這裡修不了那件事（painter 是同步的，
+        // 再呼叫一次會丟在同一行）。這裡只負責不要說謊。
+      }
+    } catch (err) {
+      // 後面那筆帶著四格完整的值，由它說話。
+      if (revision !== usageRevision) return;
+      failure = `用量設定沒有存好：${String(err?.message ?? err)}`;
+      paintUsage(usageStatus, failure);
+    } finally {
+      usageSavesUnsettled--;
+      if (usageSavesUnsettled === 0 && usageReadOwed) {
+        usageReadOwed = false;
+        void refreshUsage(failure);
+      }
     }
-  } catch (err) {
-    paintUsage(usageStatus, `用量設定沒有存好：${String(err?.message ?? err)}`);
-  }
+  });
+  usageSaving = saved.catch(() => {});
+  return saved;
 }
 
 async function refreshUsageBoard(event) {
   if (!isTrustedUserAction(event) || invoke === null) return;
   try {
     const raw = await invoke("usage_public_status_refresh");
+    if (usageRepaintWaits()) return;
     paintUsage(raw);
   } catch (err) {
+    if (usageRepaintWaits()) return;
     paintUsage(usageStatus, `公開看板沒有查到：${String(err?.message ?? err)}`);
   }
 }
@@ -3232,6 +3277,8 @@ el.usageLocalDir?.addEventListener("change", (event) => void setUsageConfig(even
 el.usageRefresh?.addEventListener("click", (event) => void refreshUsageBoard(event));
 globalThis.__TAURI__?.event
   ?.listen?.("usage-status-changed", () => {
+    // 存檔途中原生端也會送這個事件。
+    if (usageRepaintWaits()) return;
     void refreshUsage();
   })
   ?.catch?.(() => {});
