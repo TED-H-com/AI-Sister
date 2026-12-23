@@ -7,8 +7,10 @@
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use fs4::FileExt;
 use serde::{Deserialize, Serialize};
 
@@ -1372,8 +1374,9 @@ impl Config {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, toml::to_string_pretty(self)?)?;
-        Ok(())
+        let body = toml::to_string_pretty(self)?;
+        write_config(path, |file| file.write_all(body.as_bytes()))
+            .context("設定沒有儲存，原設定沒有改變")
     }
 
     /// 設定頁只改 `[brain] command` / `args`。沒畫出來的欄位原封不動。
@@ -1453,6 +1456,62 @@ impl Config {
             local_sessions_dir,
         };
     }
+}
+
+/// 沿用原本 `std::fs::write` 的行為：跟到連結指向的檔案，目標還不存在也能建立。
+/// 直接 rename 到連結上會把連結本身換掉。寫鎖仍留在呼叫端指定的路徑旁。
+fn config_destination(path: &Path) -> io::Result<(PathBuf, Option<File>)> {
+    let mut path = path.to_owned();
+    for _ in 0..=40 {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => path = path.with_file_name(path.read_link()?),
+            Ok(meta) if meta.is_file() => {
+                // 即使目錄可寫，也不能靠換檔繞過原設定檔的寫入權限。
+                let original = OpenOptions::new().write(true).open(&path)?;
+                return Ok((path, Some(original)));
+            }
+            Ok(_) => return Err(io::ErrorKind::InvalidInput.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((path, None)),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::ErrorKind::InvalidInput.into())
+}
+
+fn write_config(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let (destination, original) = config_destination(path)?;
+    let mut nonce = [0; 16];
+    getrandom::getrandom(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
+    let temp =
+        destination.with_file_name(format!(".config-{:032x}.tmp", u128::from_ne_bytes(nonce)));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if original.is_some() {
+        use std::os::unix::fs::OpenOptionsExt;
+        // 內容寫進去之前先收到只有自己能讀，再照原檔的權限放開。
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let result = (|| {
+        #[cfg(unix)]
+        if let Some(original) = &original {
+            file.set_permissions(original.metadata()?.permissions())?;
+        }
+        // 換檔之前放掉原檔的 handle。
+        drop(original);
+        write(&mut file)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        // 換檔是最後一步。成功後不能再回報「原設定沒有改變」。
+        std::fs::rename(&temp, &destination)
+    })();
+    if result.is_err() {
+        // 回報的是寫入為什麼沒完成；暫存檔刪不掉不蓋過那個原因。
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 /// 寫鎖放在 config 的 sibling；檔案本身可被 truncate/recreate，鎖不能跟著 inode
@@ -1912,6 +1971,102 @@ mod tests {
             SensitiveFieldState::Clear,
             browser_url,
         )
+    }
+
+    fn config_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sister-config-{name}-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn config_partial_write_keeps_original_bytes_and_removes_temp() {
+        let dir = config_test_dir("partial");
+        let path = dir.join("config.toml");
+        let original = "# 保留原註解\n[brain]\ncommand = 'old'\n".as_bytes();
+        std::fs::write(&path, original).unwrap();
+
+        let error = write_config(&path, |file| {
+            file.write_all(b"[brain]\ncommand = 'ne")?;
+            Err(io::ErrorKind::StorageFull.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn config_failed_rename_removes_temp() {
+        let dir = config_test_dir("rename");
+        let path = dir.join("config.toml");
+        let result = write_config(&path, |file| {
+            file.write_all(b"[brain]\ncommand = 'new'\n")?;
+            // 寫完才讓目標變成目錄，讓最後的換檔失敗。
+            std::fs::create_dir(&path)
+        });
+        assert!(result.is_err());
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn config_update_replaces_file_and_leaves_only_config_and_lock() {
+        let dir = config_test_dir("update");
+        let path = dir.join("config.toml");
+        let original = b"[brain]\ncommand = 'old'\n";
+        std::fs::write(&path, original).unwrap();
+        #[cfg(unix)]
+        let previous = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            File::open(&path).unwrap()
+        };
+
+        Config::update(&path, |config| {
+            config.set_brain_cli_from_page("new".into(), vec!["bridge".into()]);
+            Ok(())
+        })
+        .unwrap();
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.brain.command, "new");
+        assert_eq!(saved.brain.args, ["bridge"]);
+        assert!(dir.join("config.toml.write-lock").is_file());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(io::read_to_string(previous).unwrap().as_bytes(), original);
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_save_follows_relative_links_even_when_the_target_is_missing() {
+        use std::os::unix::fs::symlink;
+
+        let dir = config_test_dir("link");
+        let path = dir.join("config.toml");
+        let target = dir.join("saved/brain.toml");
+        std::fs::create_dir(dir.join("saved")).unwrap();
+        symlink("saved/brain.toml", &path).unwrap();
+        for command in ["first", "second"] {
+            let mut config = Config::default();
+            config.brain.command = command.into();
+            config.save(&path).unwrap();
+            assert!(path.is_symlink());
+            assert_eq!(Config::load(&target).unwrap().brain.command, command);
+            assert_eq!(std::fs::read_dir(dir.join("saved")).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
