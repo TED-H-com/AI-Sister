@@ -8,63 +8,36 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, ensure};
-use sister_core::provider_cli::{BrainProvider, PrivateWorkspace};
-
-static NEXT_PROMPT_FILE: AtomicU64 = AtomicU64::new(1);
+use sister_core::provider_cli::{BRIDGE_ROOT, BrainProvider, PrivateWorkspace};
 
 struct PrivatePromptFile {
     path: PathBuf,
     // Windows 用 DELETE_ON_CLOSE；handle 要活到 provider 完整讀完。行程被 Job
     // Object 強制收掉時 OS 也會清檔，不必等 Rust Drop。
     _file: File,
+    // 先關檔，再由工作目錄統一處理刪除、權限修復與失敗回報。
+    _directory: PrivateWorkspace,
 }
 
 impl PrivatePromptFile {
     fn create(contents: &str) -> Result<Self> {
-        let directory = std::env::temp_dir()
-            .join("AI-Sister")
-            .join("provider-prompts");
-        std::fs::create_dir_all(&directory)
-            .with_context(|| format!("建立 provider prompt 目錄 {}", directory.display()))?;
-
-        for _ in 0..32 {
-            let serial = NEXT_PROMPT_FILE.fetch_add(1, Ordering::Relaxed);
-            let path = directory.join(format!(
-                "prompt-{}-{}-{}.txt",
-                std::process::id(),
-                sister_core::now_ms(),
-                serial
-            ));
-            let opened = open_private_new(&path);
-            let file = match opened {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("建立 provider prompt {}", path.display()));
-                }
-            };
-            let mut prompt = Self { path, _file: file };
-            prompt
-                ._file
-                .write_all(contents.as_bytes())
-                .with_context(|| format!("寫入 provider prompt {}", prompt.path.display()))?;
-            prompt
-                ._file
-                .flush()
-                .with_context(|| format!("寫入 provider prompt {}", prompt.path.display()))?;
-            return Ok(prompt);
-        }
-        anyhow::bail!("建立 provider prompt 檔時連續撞名")
-    }
-}
-
-impl Drop for PrivatePromptFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let directory = PrivateWorkspace::for_bridge()?;
+        let path = directory.path().join("prompt.txt");
+        let file = open_private_new(&path)
+            .with_context(|| format!("建立 provider prompt {}", path.display()))?;
+        let mut prompt = Self {
+            path,
+            _file: file,
+            _directory: directory,
+        };
+        prompt
+            ._file
+            .write_all(contents.as_bytes())
+            .and_then(|()| prompt._file.flush())
+            .with_context(|| format!("寫入 provider prompt {}", prompt.path.display()))?;
+        Ok(prompt)
     }
 }
 
@@ -108,7 +81,7 @@ fn run_prompt(provider: BrainProvider, executable: &Path, prompt: &str) -> Resul
 
     // CLI 的 cwd 固定是一個空的 private directory，不是 recorder 啟動時碰巧位於
     // 哪個 workspace。送出去的使用者正文仍只有 stdin／Grok prompt file 那一份。
-    let workspace = PrivateWorkspace::create()?;
+    let workspace = PrivateWorkspace::for_bridge()?;
     let prompt_file = if provider == BrainProvider::Grok {
         Some(PrivatePromptFile::create(prompt)?)
     } else {
@@ -118,6 +91,7 @@ fn run_prompt(provider: BrainProvider, executable: &Path, prompt: &str) -> Resul
     let mut command = Command::new(executable);
     command
         .args(&args)
+        .env_remove(BRIDGE_ROOT)
         .current_dir(workspace.path())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -242,10 +216,14 @@ exec sleep 5
             // macOS 的 `temp_dir()` 會給 `/var/...`，而 child 的 `pwd` 會把同一條
             // 路徑實體化成 `/private/var/...`。先把共同的既存 parent 正規化，
             // 比較的才是同一個目錄，不是兩種字面拼法。
+            // 暫存目錄是所有帳號共用的，產品那一層帶著 uid；工作目錄直接放在
+            // 它底下那一層，不是巢在別的地方。
             let expected_parent = std::fs::canonicalize(std::env::temp_dir())
                 .unwrap()
-                .join("AI-Sister");
-            assert!(cwd.starts_with(expected_parent));
+                // SAFETY: geteuid 沒有前置條件，也不會失敗。
+                .join(format!("AI-Sister-{}", unsafe { libc::geteuid() }))
+                .join("provider-workspaces-v1");
+            assert_eq!(cwd.parent(), Some(expected_parent.as_path()));
             assert_ne!(cwd, root);
             assert!(
                 !cwd.exists(),
