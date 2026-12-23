@@ -1,8 +1,11 @@
 # Rust API reference
 
-Use [the runnable examples](DEVELOPER_USAGE.md) to try the following interfaces with synthetic data.
-The [core exports](../crates/sister-core/src/lib.rs) and [usage exports](../crates/sister-usage/src/lib.rs)
-are local Rust interfaces. Running `cargo doc --no-deps -p sister-core -p sister-usage` builds their full signatures.
+`sister-core` and `sister-usage` are workspace crates in this repository: they are not published to
+crates.io, and their interfaces carry no compatibility promise between versions.
+Running `cargo doc --no-deps -p sister-core -p sister-usage` builds the full signatures of the
+[core exports](../crates/sister-core/src/lib.rs) and [usage exports](../crates/sister-usage/src/lib.rs).
+The [runnable examples](DEVELOPER_USAGE.md) cover a lookup with `answer::answers` and a local usage
+scan, both on synthetic data.
 
 ## From a signal to a cited answer
 
@@ -11,7 +14,7 @@ are local Rust interfaces. Running `cargo doc --no-deps -p sister-core -p sister
 | L0, observations | [`Signal`, `FocusEvent`, `FrameCapture`](../crates/sister-core/src/model.rs) and [`Db`](../crates/sister-core/src/db.rs) | Keep the source and observation time. A repeated frame can belong to the same sighting. |
 | L1, extracted facts | [`extract`](../crates/sister-core/src/facts.rs) and [`answer::answers_during`](../crates/sister-core/src/answer.rs) | Each answer has a `latest` fact and a `sightings` count in the same time range. Check `Answers::truncated` before treating the list as complete. |
 | L2, interpretations | [`brain`](../crates/sister-core/src/brain.rs) and [`grounded_answer`](../crates/sister-core/src/grounded_answer.rs) | Preserve evidence references. The configured CLI can receive original screen text when cloud reading is authorized. |
-| L3, reviewed state | [`reviewer::L3Write`](../crates/sister-core/src/reviewer.rs) | The reviewer checks evidence before approved state changes. Keep the source trail with derived records. |
+| L3, reviewed state | [`reviewer::run`](../crates/sister-core/src/reviewer.rs) | Before a round writes commitments or entities from a card, it rereads the L0 originals behind that card. It passes over a card whose originals are gone. `ReviewResult::ran` is `false` when the round did not start, and `skip` holds the reason. The L3 write methods on `Db` take a `reviewer::L3Write`, which only that module can create. |
 
 `Db::open_in_memory()` gives a new test database. For existing data use
 `Db::open_read_only(&path)` for inspection. `Db::open(&path)` can create or migrate a database.

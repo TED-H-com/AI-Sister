@@ -52,7 +52,7 @@ and resent automatically to the currently selected CLI once you have answered.
 Download from the [project page](https://ted-h-com.github.io/AI-Sister/en/) or
 [Releases](https://github.com/TED-H-com/AI-Sister/releases).
 
-## Reconnect a CLI and check usage in a source build
+## Reconnect a CLI, check local usage, review consent
 
 **If a CLI moved**, open Settings → 大腦 and find the card marked 原連線失效.
 When the new location is detected, choose 重新連接. If the CLI is missing, install it
@@ -61,25 +61,28 @@ Cancellation or failure preserves it. The selected CLI controls model choice.
 AI-Sister rejects a reply if either stdout or stderr exceeds 4 MiB. On cancellation
 or timeout the supervisor removes the bridge workspace and Grok prompt file.
 
-**For local usage**, open Settings → 用量與公開重置看板, enter the absolute path to
+**For local usage**, open Settings → 用量與公開重置看板（選配）, enter the absolute path to
 a session JSONL directory, then check 讀本機 Codex／Claude session JSONL.
-Changes save immediately. Uncheck it to stop. Both the local reader and the
-public board default to off and have separate switches. The reader searches
-only the specified directory and skips credential files and symbolic links.
+Changes save immediately. Uncheck it to stop. The local reader and the public
+board have separate switches, and both default to off.
 
+- The reader opens only the directory you enter, up to four levels down. It
+  rejects a relative path, does not expand `~` and does not search your home
+  directory. It does not open credential files, symbolic links, or files and
+  folders whose names start with a dot.
 - The latest record and quota snapshot have separate timestamps. A measured
   zero stays zero. Missing remaining quota stays unknown.
-- The reader selects up to 64 recently modified files, with limits of 2 MiB
-  per file, 8 MiB per scan and 256 KiB per line. Damaged or oversized lines
-  leave valid observations intact and mark the scan as partial.
-- With four synthetic files on Linux, the median scan time fell from
-  **13.726 ms to 6.332 ms** across 11 alternating rounds of eight scans per
-  version. That is **53.9%** less time for identical reports.
-  [Method and examples](docs/DEVELOPER_USAGE.md)
+- The reader takes the 64 most recently modified `.jsonl` files at most, with
+  limits of 8 MiB per scan and 256 KiB per line, and skips any file over 2 MiB
+  whole. Damaged or overlong lines, or a session file that may have gone
+  unread, leave valid observations intact and mark the scan as partial.
 
-Run `sister consent` to check local recording permission. When terms change,
-the status includes the current version and a renewal command for that data
-directory. To grant local recording alone, run `sister consent --grant local-recording`.
+`sister consent` lists the status of the four consent sheets and changes nothing.
+A sheet signed under older terms is marked as not in effect, with the command to
+sign it again (including `--data-dir` outside the default data directory). After
+the terms shared by the first three sheets change, the first grant keeps only the
+sheets it names: `sister consent --grant local-recording` alone returns the other
+three to unsigned.
 
 ## Claude Code / Codex Skill
 
@@ -608,7 +611,7 @@ into the script locks in the currently accepted scores. To deliberately accept a
 find out what changed, update the script's `expected_scores`, then run
 `python3 scripts/check-recall-baseline.py --update-readme` to regenerate the table. That command
 regenerates the tables in the Chinese [README.md](README.md); the two tables below are a translated
-copy as of v0.1.0-alpha.170.
+copy of them.
 
 | Configuration | Recall@5 | Answer accuracy | Source accuracy | Model calls | Cost |
 |---|---:|---:|---:|---:|---:|
@@ -903,8 +906,10 @@ baselines and the remaining disk gap are recorded in the opening section.
 
 ## Document map
 
-Most documents under `docs/` and `research/` are in Traditional Chinese;
-[docs/WINDOWS-CODE-SIGNING.md](docs/WINDOWS-CODE-SIGNING.md) is in English.
+Most documents under `docs/` and `research/` are in Traditional Chinese. The English ones are
+[docs/PERSONA-GUIDELINES.md](docs/PERSONA-GUIDELINES.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md),
+[docs/DEVELOPER_USAGE.md](docs/DEVELOPER_USAGE.md) and
+[docs/WINDOWS-CODE-SIGNING.md](docs/WINDOWS-CODE-SIGNING.md).
 
 | Document | Contents |
 |---|---|
@@ -919,8 +924,8 @@ Most documents under `docs/` and `research/` are in Traditional Chinese;
 | [research/tech-stack.md](research/tech-stack.md) | Technology survey: per-OS capture, Traditional Chinese OCR, SQLite FTS5 and vectors, Tauri overlay, resource budget |
 | [research/cost-model.md](research/cost-model.md) | LLM cost estimates (2026-08 prices): monthly cost for four architecture scenarios |
 | [docs/PERSONA-GUIDELINES.md](docs/PERSONA-GUIDELINES.md) | Persona character definitions, Prompt boundaries and micro-dialectics, and the four-layer memory retention and deletion model |
-| [docs/API_REFERENCE.md](docs/API_REFERENCE.md) | Rust interfaces for memory, evidence and usage |
-| [docs/DEVELOPER_USAGE.md](docs/DEVELOPER_USAGE.md) | Run a synthetic lookup and read a local session report |
+| [docs/API_REFERENCE.md](docs/API_REFERENCE.md) | Rust interfaces of the in-repo workspace crates `sister-core` and `sister-usage` (memory, evidence, local usage); not published to crates.io, no compatibility promise between versions |
+| [docs/DEVELOPER_USAGE.md](docs/DEVELOPER_USAGE.md) | Run a synthetic phone lookup, read a local session usage report, and rerun the scan timing |
 
 The design started from a roundtable debate among four models (Claude / Gemini / Grok / ChatGPT), 7
 questions × 5 rounds. The verbatim extraction is a private conversation and hasn't been published, but
