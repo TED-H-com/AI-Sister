@@ -28,6 +28,8 @@ pub struct Runtime {
     pub active_generation: Arc<AtomicU64>,
     pub admission: Arc<Mutex<()>>,
     pub transition: Arc<Mutex<()>>,
+    /// 設定頁的存檔一次只做一筆。
+    pub saving: Mutex<()>,
 }
 
 impl Runtime {
@@ -38,6 +40,7 @@ impl Runtime {
             active_generation: Arc::new(AtomicU64::new(NO_ACTIVE_GENERATION)),
             admission: Arc::new(Mutex::new(())),
             transition: Arc::new(Mutex::new(())),
+            saving: Mutex::new(()),
         }
     }
 }
@@ -56,11 +59,18 @@ pub fn next_generation(current: u64) -> u64 {
     current.saturating_add(1)
 }
 
+/// 讓進行中的查詢作廢，並等它的連線結束才回來。設定頁存檔走這一支。
 pub fn stop_intent(runtime: &Runtime) {
     let _transition = runtime
         .transition
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::advance_generation(&runtime.generation, next_generation);
+}
+
+/// 只讓進行中的查詢作廢，不等它的連線。系統匣全停走這一支：連線由全停自己的
+/// activity drain 等完，按鍵不能卡在一次最長 20 秒的查詢後面。
+pub fn discard_in_flight(runtime: &Runtime) {
     crate::advance_generation(&runtime.generation, next_generation);
 }
 
@@ -362,4 +372,42 @@ fn usage_settings(usage: &sister_core::config::UsageConfig) -> UsageSettings {
 fn scan_configured(usage: &sister_core::config::UsageConfig) -> sister_usage::LocalUsageReport {
     ConfiguredSessionAdapter::from_config(usage.local_sessions_enabled, &usage.local_sessions_dir)
         .report()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// 握著 `transition` 代表一次查詢的連線還沒結束。
+    fn returns_while_a_transport_is_running(call: fn(&Runtime), patience: Duration) -> (bool, u64) {
+        let runtime = Arc::new(Runtime::new());
+        let transport = runtime.transition.lock().expect("transport fence");
+        let (done, waited) = mpsc::channel();
+        let caller = Arc::clone(&runtime);
+        std::thread::spawn(move || {
+            call(&caller);
+            let _ = done.send(());
+        });
+        let returned = waited.recv_timeout(patience).is_ok();
+        let generation = runtime.generation.load(Ordering::Acquire);
+        drop(transport);
+        (returned, generation)
+    }
+
+    #[test]
+    fn the_tray_discards_in_flight_work_without_waiting_for_its_transport() {
+        let (returned, generation) =
+            returns_while_a_transport_is_running(discard_in_flight, Duration::from_secs(10));
+        assert!(returned, "連線還沒結束時，全停的作廢動作沒有回來");
+        assert_eq!(generation, 1);
+    }
+
+    #[test]
+    fn a_settings_save_still_waits_for_the_transport_before_it_moves_on() {
+        let (returned, generation) =
+            returns_while_a_transport_is_running(stop_intent, Duration::from_millis(300));
+        assert!(!returned, "連線還沒結束，設定頁的存檔就往下走了");
+        assert_eq!(generation, 0);
+    }
 }

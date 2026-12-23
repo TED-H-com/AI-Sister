@@ -1,9 +1,19 @@
 //! 直接檢查桌面兩個退出入口與系統匣全停的實際接線，Linux 也能跑。
 const MAIN: &str = include_str!("../../../apps/desktop/src-tauri/src/main.rs");
 
+const USAGE: &str = include_str!("../../../apps/desktop/src-tauri/src/usage_status.rs");
+
 fn body(name: &str) -> String {
+    body_in(MAIN, name)
+}
+
+fn usage_body(name: &str) -> String {
+    body_in(USAGE, name)
+}
+
+fn body_in(source: &str, name: &str) -> String {
     let start = format!("fn {name}(");
-    let (_, rest) = MAIN.split_once(&start).unwrap();
+    let (_, rest) = source.split_once(&start).unwrap();
     let (body, _) = rest.split_once("\n}").unwrap();
     body.lines()
         .map(|line| line.split("//").next().unwrap())
@@ -12,20 +22,54 @@ fn body(name: &str) -> String {
 }
 
 #[test]
-fn tray_enqueues_stop_before_every_usage_read() {
+fn tray_enqueues_stop_before_anything_that_can_wait() {
     let dispatch = body("dispatch_master_stop_menu");
     let sends: Vec<_> = dispatch
         .match_indices("master_stop_queue().send(")
         .collect();
-    let reads: Vec<_> = dispatch.match_indices("usage_status::read_view(").collect();
     assert_eq!(sends.len(), 1);
-    assert!(!reads.is_empty());
     let send = sends[0].0;
-    for intent in ["shell.cli_status.cancel()", "usage_status::stop_intent("] {
-        assert!(dispatch.find(intent).unwrap() < send);
+    let later: Vec<_> = ["usage_status::", "shell.cli_status."]
+        .into_iter()
+        .flat_map(|call| dispatch.match_indices(call))
+        .collect();
+    assert!(later.len() >= 3, "{later:?}");
+    for (at, call) in later {
+        assert!(send < at, "{call} 排在全停前面");
     }
-    for (read, _) in reads {
-        assert!(send < read);
+    // 會等連線結束的那一支不能出現在系統匣這條路上。
+    assert!(!dispatch.contains("usage_status::stop_intent("));
+    for call in [
+        "shell.cli_status.cancel()",
+        "usage_status::discard_in_flight(",
+        "usage_status::read_view(",
+    ] {
+        assert!(dispatch.contains(call), "{call}");
+    }
+    assert!(!usage_body("discard_in_flight").contains(".lock()"));
+    let waiting = usage_body("stop_intent");
+    assert!(waiting.contains(".transition") && waiting.contains(".lock()"));
+}
+
+/// 沒標 `(async)` 的 command 在主執行緒上跑；它一等連線，系統匣就整個不會動。
+#[test]
+fn every_usage_command_that_waits_on_a_transport_runs_off_the_main_thread() {
+    let waits = [
+        "usage_status::refresh_blocking(",
+        "usage_status::stop_intent(",
+    ];
+    let mut found = Vec::new();
+    for command in MAIN.split("\n#[tauri::command").skip(1) {
+        let (attribute, rest) = command.split_once('\n').unwrap();
+        let (signature, rest) = rest.split_once('(').unwrap();
+        let (body, _) = rest.split_once("\n}").unwrap();
+        if waits.iter().any(|call| body.contains(call)) {
+            found.push((signature.trim().to_owned(), attribute.to_owned()));
+        }
+    }
+    assert_eq!(found.len(), 2, "{found:?}");
+    for (signature, attribute) in found {
+        assert_eq!(attribute, "(async)]", "{signature}");
     }
 }
 

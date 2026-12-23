@@ -1420,18 +1420,19 @@ fn dispatch_master_stop_menu(app: &tauri::AppHandle, menu_id: &str) {
         return;
     };
     let shell = app.state::<Shell>();
-    if matches!(action, MasterStopAction::Engage) {
-        shell.cli_status.cancel();
-        usage_status::stop_intent(&shell.usage);
-    }
-    if master_stop_queue()
+    // 先排進去：排在它前面的步驟只要會等，全停就跟著晚。
+    let queued = master_stop_queue()
         .send(MasterStopJob {
             app: app.clone(),
             data_dir: shell.data_dir.clone(),
             action,
         })
-        .is_err()
-    {
+        .is_ok();
+    if matches!(action, MasterStopAction::Engage) {
+        shell.cli_status.cancel();
+        usage_status::discard_in_flight(&shell.usage);
+    }
+    if !queued {
         finish_master_stop_menu(
             app,
             Err("全停 worker 已經結束，這次按鍵沒有執行".to_string()),
@@ -6356,7 +6357,8 @@ fn usage_status_read(shell: tauri::State<'_, Shell>) -> usage_status::UsageStatu
     )
 }
 
-#[tauri::command]
+/// 會等連線，所以不在主執行緒上跑：主執行緒一卡住，系統匣的全停也按不下去。
+#[tauri::command(async)]
 fn usage_public_status_set(
     enabled: sister_core::config::UsagePublicStatusEnabled,
     reaction_enabled: sister_core::config::UsageResetReactionEnabled,
@@ -6365,6 +6367,11 @@ fn usage_public_status_set(
     app: tauri::AppHandle,
     shell: tauri::State<'_, Shell>,
 ) -> Result<usage_status::UsageStatusView, String> {
+    let _saving = shell
+        .usage
+        .saving
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     usage_status::stop_intent(&shell.usage);
     let was_enabled = config_path().ok().and_then(|path| {
         sister_core::config::Config::load(&path)
@@ -6400,7 +6407,8 @@ fn usage_public_status_set(
     Ok(view)
 }
 
-#[tauri::command]
+/// 會等連線，所以不在主執行緒上跑。
+#[tauri::command(async)]
 fn usage_public_status_refresh(
     app: tauri::AppHandle,
     shell: tauri::State<'_, Shell>,
