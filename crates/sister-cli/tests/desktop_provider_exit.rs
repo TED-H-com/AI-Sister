@@ -117,6 +117,32 @@ fn a_usage_settings_save_invalidates_before_and_after_it_writes() {
     assert!(once(&refresh, "runtime.admission.lock()") < once(&refresh, "DedupStore::load("));
 }
 
+/// 被作廢的查詢交回畫面之前要重問全停：作廢它的可能正是全停，也可能只是設定頁存檔。
+/// 開始時抄下的那一份和寫死的「已全停」都會畫錯。桌面 crate 自己的測試跑不到這一段，
+/// 所以用數的：每一處世代檢查後面接的回傳，都是重問的那一支。
+#[test]
+fn an_invalidated_usage_query_asks_the_stop_state_again_before_it_answers() {
+    let refresh = usage_body("refresh_blocking");
+    let checks: Vec<_> = refresh.match_indices("!=expected_generation").collect();
+    // 真的掃到了：進場、排到之後、連線前兩處、連線中的停止條件、連線後。
+    assert_eq!(checks.len(), 6, "{refresh}");
+    for (at, _) in checks {
+        let (_, answer) = refresh[at..].split_once("returnOk((").unwrap();
+        assert!(
+            answer.starts_with("view_after_invalidation(runtime,data_dir,stopped)"),
+            "{}",
+            answer.chars().take(80).collect::<String>()
+        );
+    }
+    let view = usage_body("view_after_invalidation");
+    for step in [
+        "stopped||data_dir.is_some_and(sister_hands::master_stop::is_stopped)",
+        "read_view(runtime,data_dir,stopped)",
+    ] {
+        assert!(view.contains(step), "{step}");
+    }
+}
+
 /// 這個檔案在 Windows 上讀到的是 CRLF 的原始碼。行尾不同，掃出來的東西不能不同；
 /// 上面那條曾經在 Linux 綠、在 Windows 紅。
 #[test]
