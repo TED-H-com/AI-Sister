@@ -3,6 +3,17 @@ const MAIN: &str = include_str!("../../../apps/desktop/src-tauri/src/main.rs");
 
 const USAGE: &str = include_str!("../../../apps/desktop/src-tauri/src/usage_status.rs");
 
+/// 會等連線結束的兩支 usage 函式。
+const WAITS_ON_TRANSPORT: [&str; 2] = [
+    "usage_status::refresh_blocking(",
+    "usage_status::stop_intent(",
+];
+
+/// `include_str!` 讀的是磁碟上的位元組，而 Windows 的 checkout 是 CRLF。
+fn normalized(source: &str) -> String {
+    source.replace("\r\n", "\n")
+}
+
 fn body(name: &str) -> String {
     body_in(MAIN, name)
 }
@@ -11,6 +22,7 @@ fn usage_body(name: &str) -> String {
     body_in(USAGE, name)
 }
 
+/// 逐行去掉註解、再去掉所有空白，所以行尾是 LF 還是 CRLF 都得到同一串。
 fn body_in(source: &str, name: &str) -> String {
     let start = format!("fn {name}(");
     let (_, rest) = source.split_once(&start).unwrap();
@@ -19,6 +31,25 @@ fn body_in(source: &str, name: &str) -> String {
         .map(|line| line.split("//").next().unwrap())
         .flat_map(str::split_whitespace)
         .collect()
+}
+
+/// 函式本體呼叫了 `waits` 任一支的 `#[tauri::command]`：函式簽名的開頭，以及
+/// `#[tauri::command` 之後到行尾的那一段 attribute。
+///
+/// attribute 是整行拿來比的，所以先把行尾換成 LF：少了這一步，CRLF 的 checkout
+/// 會讓每一段 attribute 尾巴多一個 `\r`。
+fn commands_calling(source: &str, waits: &[&str]) -> Vec<(String, String)> {
+    let source = normalized(source);
+    let mut found = Vec::new();
+    for command in source.split("\n#[tauri::command").skip(1) {
+        let (attribute, rest) = command.split_once('\n').unwrap();
+        let (signature, rest) = rest.split_once('(').unwrap();
+        let (body, _) = rest.split_once("\n}").unwrap();
+        if waits.iter().any(|call| body.contains(call)) {
+            found.push((signature.trim().to_owned(), attribute.to_owned()));
+        }
+    }
+    found
 }
 
 #[test]
@@ -54,23 +85,32 @@ fn tray_enqueues_stop_before_anything_that_can_wait() {
 /// 沒標 `(async)` 的 command 在主執行緒上跑；它一等連線，系統匣就整個不會動。
 #[test]
 fn every_usage_command_that_waits_on_a_transport_runs_off_the_main_thread() {
-    let waits = [
-        "usage_status::refresh_blocking(",
-        "usage_status::stop_intent(",
-    ];
-    let mut found = Vec::new();
-    for command in MAIN.split("\n#[tauri::command").skip(1) {
-        let (attribute, rest) = command.split_once('\n').unwrap();
-        let (signature, rest) = rest.split_once('(').unwrap();
-        let (body, _) = rest.split_once("\n}").unwrap();
-        if waits.iter().any(|call| body.contains(call)) {
-            found.push((signature.trim().to_owned(), attribute.to_owned()));
-        }
-    }
+    let found = commands_calling(MAIN, &WAITS_ON_TRANSPORT);
     assert_eq!(found.len(), 2, "{found:?}");
     for (signature, attribute) in found {
         assert_eq!(attribute, "(async)]", "{signature}");
     }
+}
+
+/// 這個檔案在 Windows 上讀到的是 CRLF 的原始碼。行尾不同，掃出來的東西不能不同；
+/// 上面那條曾經在 Linux 綠、在 Windows 紅。
+#[test]
+fn a_crlf_checkout_is_read_the_same_as_an_lf_one() {
+    for (source, function) in [(MAIN, "dispatch_master_stop_menu"), (USAGE, "stop_intent")] {
+        let lf = normalized(source);
+        let crlf = lf.replace('\n', "\r\n");
+        assert!(crlf.contains("\r\n") && !lf.contains('\r'));
+        let body = body_in(&lf, function);
+        assert!(!body.is_empty(), "{function}");
+        assert_eq!(body_in(&crlf, function), body, "{function}");
+    }
+    let lf = normalized(MAIN);
+    let found = commands_calling(&lf, &WAITS_ON_TRANSPORT);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(
+        commands_calling(&lf.replace('\n', "\r\n"), &WAITS_ON_TRANSPORT),
+        found
+    );
 }
 
 #[test]
