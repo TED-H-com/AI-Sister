@@ -1534,8 +1534,8 @@ impl Unsaved {
 }
 
 /// 存檔用的暫存檔：和設定檔同一個目錄，`.config-` 接 32 個小寫十六進位字，`.tmp` 結尾。
-fn temp_path(destination: &Path, nonce: u128) -> PathBuf {
-    destination.with_file_name(format!(".config-{nonce:032x}.tmp"))
+fn temp_path(destination: &Path, id: u128) -> PathBuf {
+    destination.with_file_name(format!(".config-{id:032x}.tmp"))
 }
 
 /// 這個名字是不是 [`temp_path`] 取的。
@@ -1598,10 +1598,10 @@ fn write_config(
 ) -> Result<(), Unsaved> {
     let (destination, original) = config_destination(path).map_err(Unsaved::Untouched)?;
     sweep_abandoned_temps(&destination);
-    let mut nonce = [0; 16];
-    getrandom::getrandom(&mut nonce)
+    let mut id = [0; 16];
+    getrandom::getrandom(&mut id)
         .map_err(|error| Unsaved::Untouched(io::Error::other(error.to_string())))?;
-    let temp = temp_path(&destination, u128::from_ne_bytes(nonce));
+    let temp = temp_path(&destination, u128::from_ne_bytes(id));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -2616,8 +2616,8 @@ mod tests {
     #[test]
     fn every_temp_name_the_writer_picks_is_one_the_sweep_recognises() {
         let path = Path::new("dir").join("config.toml");
-        for nonce in [0, 1, 0xabc, u128::MAX / 3, u128::MAX] {
-            let temp = temp_path(&path, nonce);
+        for id in [0, 1, 0xabc, u128::MAX / 3, u128::MAX] {
+            let temp = temp_path(&path, id);
             assert_eq!(temp.parent(), path.parent());
             assert!(
                 is_temp_name(temp.file_name().unwrap()),
