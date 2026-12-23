@@ -11042,7 +11042,7 @@ pub mod watch {
                         how: sister_core::brain::OutboundOutcome::BadJson,
                     },
                     Look::Asked {
-                        verdict: Verdict::NoAnswer { .. },
+                        verdict: Verdict::NoAnswer { .. } | Verdict::SentWithoutReply { .. },
                         ..
                     } => sister_core::watch::DeadlineLastRound::NoAnswer {
                         how: sister_core::brain::OutboundOutcome::NoAnswer,

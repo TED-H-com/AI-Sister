@@ -219,7 +219,7 @@ impl Blind {
 
 /// 大腦對「這件事發生了嗎」的回答。
 ///
-/// 五個變體裡有**三類**是「我沒有得到答案」。它們最容易被寫成 `NotYet`，
+/// 六個變體裡有**四類**是「我沒有得到答案」。它們最容易被寫成 `NotYet`，
 /// 因為程式上最順手的寫法就是 `unwrap_or(false)`——而那一行會把
 /// 「逾時」和「她說還沒」變成同一件事。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +250,16 @@ pub enum Verdict {
         head: String,
         exit_code: Option<i32>,
     },
+    /// 有字已經寫進 CLI 的 stdin，之後這一趟出了事（提示沒寫完、回覆超過上限、
+    /// 管線讀不完、等 CLI 結束失敗），沒有可用的回覆。
+    /// **不是「根本沒送出去」**：寫進去的字收不回來。
+    SentWithoutReply {
+        /// writer 實際寫進 stdin 的字數；和外送紀錄的 `chars_sent` 是同一個數字。
+        /// 可能少於整份提示，所以這裡不說「提示送出去了」。
+        chars_written: usize,
+        /// **我們這邊看到的原因**，不是大腦說的話。
+        why: String,
+    },
     /// 根本沒問到（spawn 起不來／逾時／CLI 沒有正常回答）。
     CallFailed {
         how: OutboundOutcome,
@@ -259,12 +269,15 @@ pub enum Verdict {
 impl Verdict {
     /// 這一輪**有沒有真的拿到一個答案**。
     ///
-    /// 收尾那一句要靠它：「沒有等到」是一句斷言，而 `false` 的那三種一個字
+    /// 收尾那一句要靠它：「沒有等到」是一句斷言，而 `false` 的那四種一個字
     /// 的證據都沒拿到。
     pub fn answered(&self) -> bool {
         match self {
             Self::Happened { .. } | Self::NotYet => true,
-            Self::Unreadable { .. } | Self::NoAnswer { .. } | Self::CallFailed { .. } => false,
+            Self::Unreadable { .. }
+            | Self::NoAnswer { .. }
+            | Self::SentWithoutReply { .. }
+            | Self::CallFailed { .. } => false,
         }
     }
 
@@ -298,6 +311,11 @@ impl Verdict {
                 } else {
                     format!("大腦一個字都沒回{code}，這一輪不算數——不是「還沒有」。")
                 }
+            }
+            Self::SentWithoutReply { chars_written, why } => {
+                format!(
+                    "有 {chars_written} 個字已經寫進 CLI，但沒有拿到可用的回覆（{why}），這一輪不算數——不是「還沒有」。"
+                )
             }
             Self::CallFailed { how } => {
                 format!(
@@ -380,9 +398,10 @@ impl Look {
 pub struct Tally {
     /// 拿到了一個答案（「還沒有」也是答案）。
     pub answered: usize,
-    /// 送出去了、花了預算，但沒有拿到答案（逾時、回了讀不懂的字、CLI 非正常結束）。
+    /// 有字寫進 CLI 了，但沒有拿到答案（逾時、回了讀不懂的字、CLI 非正常結束、
+    /// 寫到一半或回覆收不下來）。
     pub unanswered: usize,
-    /// 根本沒送出去（CLI 叫不起來或 stdin 寫不進去），沒有花外送預算。
+    /// 根本沒送出去：CLI 叫不起來，或一個字都沒寫進它的 stdin。
     pub not_sent: usize,
     /// 沒有東西可以問。
     pub blind: usize,
@@ -845,13 +864,27 @@ pub fn read_verdict(stdout: &str) -> Verdict {
 /// （`codex exec --不存在的旗標` 是 2）。因此非零退出現在是 [`Verdict::NoAnswer`]，
 /// 不是 `SpawnFailed`，也不拿 stdout 建立答案。
 pub fn verdict_from_spawn(spawn: &SpawnOutcome) -> (OutboundOutcome, Verdict) {
-    if spawn.spawn_error.is_some() {
-        return (
-            OutboundOutcome::SpawnFailed,
-            Verdict::CallFailed {
-                how: OutboundOutcome::SpawnFailed,
-            },
-        );
+    if let Some(error) = &spawn.spawn_error {
+        // 一個字都沒寫進 CLI，才是「根本沒送出去」。
+        if spawn.payload_chars_written == 0 {
+            return (
+                OutboundOutcome::SpawnFailed,
+                Verdict::CallFailed {
+                    how: OutboundOutcome::SpawnFailed,
+                },
+            );
+        }
+        // 有字寫進去了。逾時那一趟的 `spawn_error` 是收尾時才補上的（writer 被叫停、
+        // 管線沒關），這一趟結束的原因仍然是逾時，由下面那一格回報。
+        if !spawn.timed_out {
+            return (
+                OutboundOutcome::NoAnswer,
+                Verdict::SentWithoutReply {
+                    chars_written: spawn.payload_chars_written,
+                    why: error.clone(),
+                },
+            );
+        }
     }
     if spawn.timed_out {
         return (
@@ -958,6 +991,80 @@ mod tests {
             }
         ));
         assert!(!matches!(verdict, Verdict::Happened { .. }));
+    }
+
+    fn asked(verdict: Verdict) -> Look {
+        Look::Asked {
+            available_chunks: 1,
+            available_capped: false,
+            chunks: 1,
+            newest_app: None,
+            verdict,
+        }
+    }
+
+    /// 寫進 CLI 之後才出事的那一輪不可以算成「根本沒送出去」：那些字已經離開了。
+    #[test]
+    fn a_round_that_failed_after_writing_to_the_cli_is_not_counted_as_never_sent() {
+        let mut lost = spawn("", Some(0));
+        lost.payload_chars_written = 4_321;
+        lost.spawn_error = Some("CLI 回覆超過 4 MiB".into());
+        let (outcome, verdict) = verdict_from_spawn(&lost);
+        assert_eq!(outcome, OutboundOutcome::NoAnswer);
+        assert_eq!(
+            verdict,
+            Verdict::SentWithoutReply {
+                chars_written: 4_321,
+                why: "CLI 回覆超過 4 MiB".into(),
+            }
+        );
+        assert!(!verdict.answered());
+        let said = verdict.message();
+        assert!(said.contains("有 4321 個字已經寫進 CLI"), "{said}");
+        assert!(said.contains("CLI 回覆超過 4 MiB"), "{said}");
+        assert!(!said.contains("根本沒"), "{said}");
+        assert!(!said.contains(&Verdict::NotYet.message()), "{said}");
+
+        let mut tally = Tally::default();
+        tally.count(&asked(verdict));
+        assert_eq!(
+            (tally.answered, tally.unanswered, tally.not_sent),
+            (0, 1, 0)
+        );
+
+        // 同一個錯誤、一個字都沒寫進去的那一趟，才是「根本沒送出去」。
+        lost.payload_chars_written = 0;
+        let (outcome, verdict) = verdict_from_spawn(&lost);
+        assert_eq!(outcome, OutboundOutcome::SpawnFailed);
+        let mut tally = Tally::default();
+        tally.count(&asked(verdict));
+        assert_eq!(
+            (tally.answered, tally.unanswered, tally.not_sent),
+            (0, 0, 1)
+        );
+    }
+
+    /// 逾時那一趟在收尾時補上的錯誤，不可以把「逾時」蓋成別的原因。
+    #[test]
+    fn a_timeout_stays_a_timeout_when_cleanup_also_reported_an_error() {
+        let mut slow = spawn("", None);
+        slow.payload_chars_written = 65_536;
+        slow.timed_out = true;
+        slow.spawn_error = Some("寫入 CLI stdin 失敗：已停止".into());
+        let (outcome, verdict) = verdict_from_spawn(&slow);
+        assert_eq!(outcome, OutboundOutcome::Timeout);
+        assert_eq!(
+            verdict,
+            Verdict::CallFailed {
+                how: OutboundOutcome::Timeout
+            }
+        );
+        let mut tally = Tally::default();
+        tally.count(&asked(verdict));
+        assert_eq!(
+            (tally.answered, tally.unanswered, tally.not_sent),
+            (0, 1, 0)
+        );
     }
 
     /// 大腦沒回東西不是它說「還沒有」。
