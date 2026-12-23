@@ -6263,6 +6263,21 @@ fn usage_is_stopped(shell: &Shell) -> bool {
     )
 }
 
+/// 一趟用量查詢交給畫面的唯一出口。`usage_status::refresh_blocking` 握著 commit
+/// 呼叫它，系統匣全停會排在它後面，所以這裡只送事件：Tauri 從背景執行緒送事件只是
+/// 丟進 event loop，不等主執行緒。
+fn publish_usage(
+    app: &tauri::AppHandle,
+) -> impl FnOnce(&usage_status::UsageStatusView, Option<&usage_status::UsageResetReactionView>) + '_
+{
+    move |view, reaction| {
+        let _ = app.emit("usage-status-changed", view);
+        if let Some(reaction) = reaction {
+            let _ = app.emit("usage-reset-reaction", reaction);
+        }
+    }
+}
+
 fn start_usage_poll_thread(app: tauri::AppHandle) {
     std::thread::Builder::new()
         .name("usage-public-status-poll".into())
@@ -6295,18 +6310,14 @@ fn start_usage_poll_thread(app: tauri::AppHandle) {
                     let Some(shell) = app_clone.try_state::<Shell>() else {
                         return;
                     };
-                    if let Ok((view, reaction)) = usage_status::refresh_blocking(
+                    usage_status::refresh_blocking(
                         &shell.usage,
                         data_dir.as_deref(),
                         usage_is_stopped(&shell),
                         sister_usage::RefreshReason::Poll,
                         generation,
-                    ) {
-                        let _ = app_clone.emit("usage-status-changed", view);
-                        if let Some(reaction) = reaction {
-                            let _ = app_clone.emit("usage-reset-reaction", reaction);
-                        }
-                    }
+                        publish_usage(&app_clone),
+                    );
                 }));
             }
         })
@@ -6398,18 +6409,14 @@ fn usage_public_status_set(
         let generation = shell.usage.generation.load(Ordering::Acquire);
         let data_dir = shell.data_dir.clone();
         let reason = sister_usage::refresh_reason_for_settings_save(was_enabled.unwrap_or(false));
-        let (view, reaction) = usage_status::refresh_blocking(
+        return Ok(usage_status::refresh_blocking(
             &shell.usage,
             data_dir.as_deref(),
             stopped,
             reason,
             generation,
-        )?;
-        let _ = app.emit("usage-status-changed", view.clone());
-        if let Some(reaction) = reaction {
-            let _ = app.emit("usage-reset-reaction", reaction);
-        }
-        return Ok(view);
+            publish_usage(&app),
+        ));
     }
     let view = usage_status::read_view(&shell.usage, shell.data_dir.as_deref(), stopped);
     let _ = app.emit("usage-status-changed", view.clone());
@@ -6424,18 +6431,14 @@ fn usage_public_status_refresh(
 ) -> Result<usage_status::UsageStatusView, String> {
     let stopped = usage_is_stopped(&shell);
     let generation = shell.usage.generation.load(Ordering::Acquire);
-    let (view, reaction) = usage_status::refresh_blocking(
+    Ok(usage_status::refresh_blocking(
         &shell.usage,
         shell.data_dir.as_deref(),
         stopped,
         sister_usage::RefreshReason::Manual,
         generation,
-    )?;
-    let _ = app.emit("usage-status-changed", view.clone());
-    if let Some(reaction) = reaction {
-        let _ = app.emit("usage-reset-reaction", reaction);
-    }
-    Ok(view)
+        publish_usage(&app),
+    ))
 }
 
 #[tauri::command]

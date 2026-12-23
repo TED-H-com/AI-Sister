@@ -15,7 +15,7 @@ use sister_usage::{
 pub use sister_usage::view::UsageStatusView;
 use std::path::Path;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
@@ -28,6 +28,10 @@ pub struct Runtime {
     pub active_generation: Arc<AtomicU64>,
     pub admission: Arc<Mutex<()>>,
     pub transition: Arc<Mutex<()>>,
+    /// 一趟查詢的結果在這把鎖裡交出去：最後一次問世代、存狀態檔、交給畫面和角色
+    /// 那一句。作廢也拿它（[`discard_in_flight`]），所以作廢一回來，被作廢的那一趟
+    /// 就什麼都不會再出去。裡面沒有連線，也不掃本機用量目錄。
+    commit: Mutex<()>,
     /// 設定頁的存檔一次只寫一筆；裡面記著已經排到的最後一筆。只有
     /// [`save_in_order`] 碰它。
     saving: Mutex<sister_usage::SaveOrder>,
@@ -41,6 +45,7 @@ impl Runtime {
             active_generation: Arc::new(AtomicU64::new(NO_ACTIVE_GENERATION)),
             admission: Arc::new(Mutex::new(())),
             transition: Arc::new(Mutex::new(())),
+            commit: Mutex::new(()),
             saving: Mutex::new(sister_usage::SaveOrder::default()),
         }
     }
@@ -110,7 +115,15 @@ pub fn wait_for_transport(runtime: &Runtime) {
 
 /// 只讓進行中的查詢作廢，不等它的連線。系統匣全停只走這一支：連線由全停自己的
 /// activity drain 等完，按鍵不能卡在一次最長 20 秒的查詢後面。
+///
+/// 它只排在「正在交出結果」的那一段後面（[`Runtime::commit`]）：那一段是寫一個小
+/// 狀態檔加上送兩個事件。排過去之後才讓世代前進，所以這支一回來，舊的那一趟就
+/// 不會再存檔、不會再畫、角色也不會再說。
 pub fn discard_in_flight(runtime: &Runtime) {
+    let _commit = runtime
+        .commit
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     crate::advance_generation(&runtime.generation, next_generation);
 }
 
@@ -191,80 +204,219 @@ fn view_after_invalidation(
     read_view(runtime, data_dir, stopped)
 }
 
+/// 查一次公開看板。每一條路都把結果交給 `publish` 恰好一次，再回同一份畫面。
+///
+/// 連線做完之後，結果在 [`Runtime::commit`] 裡交出去：握著鎖再問一次世代，還算數才
+/// 存狀態檔、才把畫面和角色那一句交給 `publish`。作廢也拿同一把鎖，所以全停或設定頁
+/// 存檔一作廢，被作廢的那一趟就不會再存、不會再畫、角色也不會再說。交結果的這一路，
+/// 全停那一格和排隊的鎖都握到交完為止。
+///
+/// 交結果的那一次 `publish` 在鎖裡跑，系統匣全停會排在它後面：它只能送事件，不能等
+/// 主執行緒，也不能再碰這個 `Runtime`。沒有結果的那幾條路在鎖外交。
 pub fn refresh_blocking(
     runtime: &Runtime,
     data_dir: Option<&Path>,
     stopped: bool,
     reason: RefreshReason,
     expected_generation: u64,
-) -> Result<(UsageStatusView, Option<UsageResetReactionView>), String> {
+    publish: impl FnOnce(&UsageStatusView, Option<&UsageResetReactionView>),
+) -> UsageStatusView {
+    let fetched = match query(runtime, data_dir, stopped, reason, expected_generation) {
+        Queried::Answered(view) => {
+            publish(&view, None);
+            return view;
+        }
+        Queried::Fetched(fetched) => fetched,
+    };
+    match fetched.commit(runtime, stopped, expected_generation) {
+        Some(committed) => {
+            publish(&committed.view, committed.reaction.as_ref());
+            committed.view
+        }
+        None => {
+            // 被作廢了：什麼都沒存。重問全停再畫，這一段不握鎖。
+            let view = view_after_invalidation(runtime, data_dir, stopped);
+            publish(&view, None);
+            view
+        }
+    }
+}
+
+/// 查詢停在哪裡。一趟查詢只產生一個、只搬一次，兩個 variant 差多大都不值得配置堆積。
+#[allow(clippy::large_enum_variant)]
+enum Queried<'a> {
+    /// 沒有結果要交：讀不到設定、被作廢、被全停擋下。這一份畫面照實交出去。
+    Answered(UsageStatusView),
+    /// 連線做完了，結果還沒交出去。
+    Fetched(Fetched<'a>),
+}
+
+/// 交完之前一直握著的兩樣：全停的那一格（全停的收尾排在交完之後），和排隊的鎖
+/// （下一趟讀狀態檔時讀得到這一趟存回去的）。
+struct Held<'a> {
+    _admission: MutexGuard<'a, ()>,
+    _admit: sister_hands::master_stop::ActivityGuard,
+}
+
+/// 連線做完、還沒交出去的一趟查詢。
+struct Fetched<'a> {
+    dir: &'a Path,
+    settings: UsageSettings,
+    store: DedupStore,
+    outcome: sister_usage::RefreshOutcome,
+    held: Held<'a>,
+}
+
+/// 算數而且存過的結果。還握著 commit：放掉它之前，作廢都排在後面。
+struct Committed<'a> {
+    view: UsageStatusView,
+    reaction: Option<UsageResetReactionView>,
+    _commit: MutexGuard<'a, ()>,
+    _held: Held<'a>,
+}
+
+impl<'a> Fetched<'a> {
+    /// 握著 commit 再問一次世代。還算數才存狀態檔，算出畫面和角色那一句，連同鎖一起
+    /// 交回去；已經作廢就什麼都不存，回 `None`。
+    fn commit(
+        self,
+        runtime: &'a Runtime,
+        stopped: bool,
+        expected_generation: u64,
+    ) -> Option<Committed<'a>> {
+        let commit = runtime
+            .commit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if runtime.generation.load(Ordering::Acquire) != expected_generation {
+            return None;
+        }
+        let Fetched {
+            dir,
+            settings,
+            store,
+            outcome,
+            held,
+        } = self;
+        if store.save(dir).is_err() {
+            // 沒記下這次看過哪個重置：角色不說，下一趟才不會把同一次再說一遍。
+            return Some(Committed {
+                view: project(
+                    runtime.generation.load(Ordering::Acquire),
+                    true,
+                    Some(sister_usage::usage_store_unwritable_message().to_owned()),
+                    stopped,
+                    &settings,
+                    &store,
+                    outcome.view.local_report,
+                    outcome.view.served_from,
+                    outcome.view.fetch_error,
+                    outcome.view.board,
+                    outcome.view.board_is_live,
+                ),
+                reaction: None,
+                _commit: commit,
+                _held: held,
+            });
+        }
+        let reaction = match outcome.reaction {
+            ResetReaction::NewlyConfirmed { product, event } => Some(UsageResetReactionView {
+                product: product.as_str(),
+                product_name: product.display_name(),
+                event_id: event.event_id.clone(),
+                announced_at: event.announced_at.clone(),
+                attribution: SOURCE_ATTRIBUTION,
+                line: format!(
+                    "公開看板剛確認一次 {} 重置。這是全球產品公告，不是你的帳號額度。",
+                    product.display_name()
+                ),
+            }),
+            ResetReaction::None => None,
+        };
+        Some(Committed {
+            view: project(
+                runtime.generation.load(Ordering::Acquire),
+                true,
+                None,
+                stopped,
+                &settings,
+                &store,
+                outcome.view.local_report,
+                outcome.view.served_from,
+                outcome.view.fetch_error,
+                outcome.view.board,
+                outcome.view.board_is_live,
+            ),
+            reaction,
+            _commit: commit,
+            _held: held,
+        })
+    }
+}
+
+/// 一趟查詢走到連線結束為止。結果怎麼交出去看 [`Fetched::commit`]。
+fn query<'a>(
+    runtime: &'a Runtime,
+    data_dir: Option<&'a Path>,
+    stopped: bool,
+    reason: RefreshReason,
+    expected_generation: u64,
+) -> Queried<'a> {
     if runtime.generation.load(Ordering::Acquire) != expected_generation {
-        return Ok((view_after_invalidation(runtime, data_dir, stopped), None));
+        return Queried::Answered(view_after_invalidation(runtime, data_dir, stopped));
     }
     let path = match sister_core::config::Config::default_path() {
         Some(path) => path,
         None => {
-            return Ok((
-                unreadable(
-                    runtime.generation.load(Ordering::Acquire),
-                    stopped,
-                    sister_usage::usage_config_missing_message(),
-                ),
-                None,
+            return Queried::Answered(unreadable(
+                runtime.generation.load(Ordering::Acquire),
+                stopped,
+                sister_usage::usage_config_missing_message(),
             ));
         }
     };
     let config = match sister_core::config::Config::load(&path) {
         Ok(config) => config,
         Err(error) => {
-            return Ok((
-                unreadable(
-                    runtime.generation.load(Ordering::Acquire),
-                    stopped,
-                    &sister_usage::usage_config_parse_message(&format!("{error:#}")),
-                ),
-                None,
+            return Queried::Answered(unreadable(
+                runtime.generation.load(Ordering::Acquire),
+                stopped,
+                &sister_usage::usage_config_parse_message(&format!("{error:#}")),
             ));
         }
     };
     let usage = config.shell.usage;
     let settings = usage_settings(&usage);
     let Some(dir) = data_dir else {
-        return Ok((
-            board_file_unreadable(
-                runtime.generation.load(Ordering::Acquire),
-                stopped,
-                &settings,
-                scan_configured(&usage),
-                sister_usage::usage_data_dir_missing_message(),
-            ),
-            None,
+        return Queried::Answered(board_file_unreadable(
+            runtime.generation.load(Ordering::Acquire),
+            stopped,
+            &settings,
+            scan_configured(&usage),
+            sister_usage::usage_data_dir_missing_message(),
         ));
     };
     let Some(_admit) = sister_hands::master_stop::admit(dir) else {
-        return Ok((read_view(runtime, data_dir, true), None));
+        return Queried::Answered(read_view(runtime, data_dir, true));
     };
     let _admission = runtime
         .admission
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if runtime.generation.load(Ordering::Acquire) != expected_generation {
-        return Ok((view_after_invalidation(runtime, data_dir, stopped), None));
+        return Queried::Answered(view_after_invalidation(runtime, data_dir, stopped));
     }
     // 排到自己才讀狀態檔。前一趟查詢存回去的結果要算進來：拿它存檔之前的那一份
     // 往下做，會把它的結果蓋掉，同一次重置也會再說一次。
     let mut store = match DedupStore::load(dir) {
         Ok(store) => store,
         Err(_) => {
-            return Ok((
-                board_file_unreadable(
-                    runtime.generation.load(Ordering::Acquire),
-                    stopped,
-                    &settings,
-                    scan_configured(&usage),
-                    sister_usage::usage_store_unreadable_message(),
-                ),
-                None,
+            return Queried::Answered(board_file_unreadable(
+                runtime.generation.load(Ordering::Acquire),
+                stopped,
+                &settings,
+                scan_configured(&usage),
+                sister_usage::usage_store_unreadable_message(),
             ));
         }
     };
@@ -273,7 +425,7 @@ pub fn refresh_blocking(
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return Ok((read_view(runtime, data_dir, stopped), None));
+        return Queried::Answered(read_view(runtime, data_dir, stopped));
     }
     runtime
         .active_generation
@@ -300,7 +452,7 @@ pub fn refresh_blocking(
             runtime
                 .active_generation
                 .store(NO_ACTIVE_GENERATION, Ordering::Release);
-            return Ok((view_after_invalidation(runtime, data_dir, stopped), None));
+            return Queried::Answered(view_after_invalidation(runtime, data_dir, stopped));
         }
         if sister_hands::master_stop::is_stopped(dir)
             || runtime.generation.load(Ordering::Acquire) != expected_generation
@@ -309,7 +461,7 @@ pub fn refresh_blocking(
             runtime
                 .active_generation
                 .store(NO_ACTIVE_GENERATION, Ordering::Release);
-            return Ok((view_after_invalidation(runtime, data_dir, stopped), None));
+            return Queried::Answered(view_after_invalidation(runtime, data_dir, stopped));
         }
         let client = sister_usage::PublicStatusClient::new();
         let outcome = sister_usage::refresh_board(&client, &mut store, &adapter, request, || {
@@ -322,57 +474,13 @@ pub fn refresh_blocking(
             .store(NO_ACTIVE_GENERATION, Ordering::Release);
         outcome
     };
-    if runtime.generation.load(Ordering::Acquire) != expected_generation {
-        return Ok((view_after_invalidation(runtime, data_dir, stopped), None));
-    }
-    if store.save(dir).is_err() {
-        return Ok((
-            project(
-                runtime.generation.load(Ordering::Acquire),
-                true,
-                Some(sister_usage::usage_store_unwritable_message().to_owned()),
-                stopped,
-                &settings,
-                &store,
-                outcome.view.local_report.clone(),
-                outcome.view.served_from,
-                outcome.view.fetch_error.clone(),
-                outcome.view.board.clone(),
-                outcome.view.board_is_live,
-            ),
-            None,
-        ));
-    }
-    let reaction = match outcome.reaction {
-        ResetReaction::NewlyConfirmed { product, event } => Some(UsageResetReactionView {
-            product: product.as_str(),
-            product_name: product.display_name(),
-            event_id: event.event_id.clone(),
-            announced_at: event.announced_at.clone(),
-            attribution: SOURCE_ATTRIBUTION,
-            line: format!(
-                "公開看板剛確認一次 {} 重置。這是全球產品公告，不是你的帳號額度。",
-                product.display_name()
-            ),
-        }),
-        ResetReaction::None => None,
-    };
-    Ok((
-        project(
-            runtime.generation.load(Ordering::Acquire),
-            true,
-            None,
-            stopped,
-            &settings,
-            &store,
-            outcome.view.local_report,
-            outcome.view.served_from,
-            outcome.view.fetch_error,
-            outcome.view.board,
-            outcome.view.board_is_live,
-        ),
-        reaction,
-    ))
+    Queried::Fetched(Fetched {
+        dir,
+        settings,
+        store,
+        outcome,
+        held: Held { _admission, _admit },
+    })
 }
 
 pub fn due_for_poll(data_dir: Option<&Path>, now_unix_ms: i64) -> bool {
@@ -593,5 +701,210 @@ mod tests {
         drop(transport);
         assert_eq!(saved, Ok(Ok(Saved::Written)), "連線沒結束，存檔就寫不下去");
         worker.join().expect("caller thread");
+    }
+
+    /// 不出門的連線：回一份固定的看板。
+    struct Board(Vec<u8>);
+
+    impl sister_usage::Transport for Board {
+        fn get(
+            &self,
+            endpoint: sister_usage::PublicEndpoint,
+        ) -> sister_usage::Result<sister_usage::TransportResponse> {
+            Ok(sister_usage::TransportResponse {
+                status: 200,
+                final_url: endpoint.url().to_owned(),
+                content_type: Some("application/json".to_owned()),
+                content_encoding: None,
+                content_length: Some(self.0.len() as u64),
+                body: self.0.clone(),
+            })
+        }
+    }
+
+    /// 只有 codex 有一次已驗證重置的看板。
+    fn board(event_id: &str, announced_at: &str) -> Board {
+        let codex = format!(
+            r#"{{"id":"{event_id}","productId":"codex","kind":"reset","announcedAt":"{announced_at}","verified":true}}"#
+        );
+        let quiet = r#"{"latestEvent":null,"forecast":null,"total":0}"#;
+        Board(
+            format!(
+                r#"{{"updatedAt":"2026-09-21T01:00:22.000Z","products":{{"codex":{{"latestEvent":{codex},"forecast":null,"total":1}},"claude":{quiet},"chatgpt":{quiet},"cursor":{quiet},"gemini":{quiet},"copilot":{quiet},"grok":{quiet}}}}}"#
+            )
+            .into_bytes(),
+        )
+    }
+
+    fn scratch_dir(label: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sister-desktop-usage-{}-{label}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create usage scratch dir");
+        dir
+    }
+
+    /// 狀態檔裡記著的那一次 codex 重置。
+    fn stored_codex_reset(dir: &Path) -> Option<String> {
+        DedupStore::load(dir)
+            .expect("usage store")
+            .seen
+            .get("codex")
+            .map(|seen| seen.id.clone())
+    }
+
+    /// 連線剛做完、帶著一次新確認重置的一趟查詢（世代 0 開始的）。磁碟上的狀態檔
+    /// 還是基準那一份。
+    fn fetched_with_a_new_reset<'a>(runtime: &'a Runtime, dir: &'a Path) -> Fetched<'a> {
+        let request = |reason, now_unix_ms| sister_usage::RefreshRequest {
+            enabled: true,
+            reaction_enabled: true,
+            stopped: false,
+            now_unix_ms,
+            reason,
+        };
+        let mut store = DedupStore::empty();
+        sister_usage::refresh_board(
+            &board("codex:2026-09-12", "2026-09-12T03:20:36.000Z"),
+            &mut store,
+            &sister_usage::UnavailableLocalUsage,
+            request(RefreshReason::Enable, 1_000),
+            || false,
+        );
+        store.save(dir).expect("baseline store");
+        let outcome = sister_usage::refresh_board(
+            &board("codex:2026-09-21", "2026-09-21T04:00:00.000Z"),
+            &mut store,
+            &sister_usage::UnavailableLocalUsage,
+            request(
+                RefreshReason::Poll,
+                1_000 + sister_usage::MIN_GET_INTERVAL_MS,
+            ),
+            || false,
+        );
+        assert!(
+            matches!(outcome.reaction, ResetReaction::NewlyConfirmed { .. }),
+            "前提：這一趟帶著一次新確認的重置"
+        );
+        assert_eq!(
+            stored_codex_reset(dir).as_deref(),
+            Some("codex:2026-09-12"),
+            "前提：磁碟上還是基準那一份"
+        );
+        Fetched {
+            dir,
+            settings: UsageSettings {
+                public_status_enabled: true,
+                reset_reaction: true,
+                local_sessions_enabled: false,
+                local_sessions_dir: String::new(),
+            },
+            store,
+            outcome,
+            held: Held {
+                _admission: runtime.admission.lock().expect("admission"),
+                _admit: sister_hands::master_stop::admit(dir).expect("activity admission"),
+            },
+        }
+    }
+
+    fn commit_is_held(runtime: &Runtime) -> bool {
+        matches!(
+            runtime.commit.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
+    /// 連線做完之後、交出去之前被作廢：不存、不畫、不說。
+    #[test]
+    fn a_result_invalidated_before_it_is_handed_over_is_neither_saved_nor_said() {
+        let dir = scratch_dir("invalidated");
+        let runtime = Runtime::new();
+        let fetched = fetched_with_a_new_reset(&runtime, &dir);
+        discard_in_flight(&runtime);
+        assert!(
+            fetched.commit(&runtime, false, 0).is_none(),
+            "作廢之後，結果還是交出去了"
+        );
+        assert_eq!(
+            stored_codex_reset(&dir).as_deref(),
+            Some("codex:2026-09-12"),
+            "作廢之後，結果還是存進狀態檔了"
+        );
+        assert!(!commit_is_held(&runtime));
+    }
+
+    /// 還算數的結果：先存，畫面和那一句連同鎖一起交回來。
+    #[test]
+    fn a_current_result_is_saved_and_comes_back_holding_the_hand_over_lock() {
+        let dir = scratch_dir("current");
+        let runtime = Runtime::new();
+        let committed = fetched_with_a_new_reset(&runtime, &dir)
+            .commit(&runtime, false, 0)
+            .expect("世代沒變，結果應該算數");
+        assert_eq!(
+            stored_codex_reset(&dir).as_deref(),
+            Some("codex:2026-09-21"),
+            "交出去之前沒有先存"
+        );
+        assert_eq!(
+            committed
+                .reaction
+                .as_ref()
+                .map(|reaction| reaction.event_id.as_str()),
+            Some("codex:2026-09-21")
+        );
+        assert!(commit_is_held(&runtime), "結果交回來時已經放掉鎖了");
+        drop(committed);
+        assert!(!commit_is_held(&runtime));
+    }
+
+    /// 結果還在交的時候按下全停：作廢排在交完之後才回來，世代也在那之後才前進。
+    #[test]
+    fn a_discard_waits_until_the_result_being_handed_over_is_out() {
+        let dir = scratch_dir("handing-over");
+        let runtime = Arc::new(Runtime::new());
+        let committed = fetched_with_a_new_reset(&runtime, &dir)
+            .commit(&runtime, false, 0)
+            .expect("世代沒變，結果應該算數");
+        let (done, waited) = mpsc::channel();
+        let discarding = Arc::clone(&runtime);
+        let worker = std::thread::spawn(move || {
+            discard_in_flight(&discarding);
+            let _ = done.send(());
+        });
+        let returned_early = waited.recv_timeout(Duration::from_millis(300)).is_ok();
+        let generation_while_handing_over = generation(&runtime);
+        drop(committed);
+        let returned = returned_early || waited.recv_timeout(Duration::from_secs(10)).is_ok();
+        if returned {
+            worker.join().expect("discarding thread");
+        }
+        assert!(!returned_early, "結果還在交，作廢就回來了");
+        assert_eq!(generation_while_handing_over, 0, "結果還在交，世代就前進了");
+        assert!(returned, "交完之後，作廢沒有回來");
+        assert_eq!(generation(&runtime), 1);
+    }
+
+    /// 存不進狀態檔：畫面說存不進去，角色不說——沒記下看過哪一次，下一趟會再說一遍。
+    #[test]
+    fn a_result_that_cannot_be_saved_is_shown_without_a_line() {
+        let dir = scratch_dir("unwritable");
+        let blocked = dir.join("not-a-directory");
+        std::fs::write(&blocked, b"").expect("plain file");
+        let runtime = Runtime::new();
+        let mut fetched = fetched_with_a_new_reset(&runtime, &dir);
+        fetched.dir = blocked.as_path();
+        let committed = fetched
+            .commit(&runtime, false, 0)
+            .expect("世代沒變，結果應該算數");
+        assert!(committed.reaction.is_none(), "沒存進去，角色還是說了");
+        assert_eq!(
+            committed.view.config_error.as_deref(),
+            Some(sister_usage::usage_store_unwritable_message())
+        );
     }
 }

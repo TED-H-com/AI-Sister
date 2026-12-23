@@ -3,6 +3,8 @@ const MAIN: &str = include_str!("../../../apps/desktop/src-tauri/src/main.rs");
 
 const USAGE: &str = include_str!("../../../apps/desktop/src-tauri/src/usage_status.rs");
 
+const DESKTOP_LOCK: &str = include_str!("../../../apps/desktop/src-tauri/Cargo.lock");
+
 /// 會等連線結束的兩支 usage 函式。
 const WAITS_ON_TRANSPORT: [&str; 2] = [
     "usage_status::refresh_blocking(",
@@ -24,8 +26,10 @@ fn usage_body(name: &str) -> String {
 
 /// 逐行去掉註解、再去掉所有空白，所以行尾是 LF 還是 CRLF 都得到同一串。
 fn body_in(source: &str, name: &str) -> String {
-    let start = format!("fn {name}(");
-    let (_, rest) = source.split_once(&start).unwrap();
+    let rest = [format!("fn {name}("), format!("fn {name}<")]
+        .iter()
+        .find_map(|start| source.split_once(start.as_str()).map(|(_, rest)| rest))
+        .unwrap_or_else(|| panic!("找不到 fn {name}"));
     let (body, _) = rest.split_once("\n}").unwrap();
     body.lines()
         .map(|line| line.split("//").next().unwrap())
@@ -82,9 +86,96 @@ fn tray_enqueues_stop_before_anything_that_can_wait() {
     ] {
         assert!(dispatch.contains(call), "{call}");
     }
-    assert!(!usage_body("discard_in_flight").contains(".lock()"));
+    // 作廢只排在「正在交出結果」那一段後面，不碰連線握著的那把，也不碰存檔和排隊的鎖。
+    let discard = usage_body("discard_in_flight");
+    assert_eq!(discard.matches(".lock()").count(), 1, "{discard}");
+    assert!(discard.contains("runtime.commit.lock()"), "{discard}");
     let waiting = usage_body("wait_for_transport");
     assert!(waiting.contains(".transition") && waiting.contains(".lock()"));
+}
+
+/// 一趟查詢的結果（狀態檔、畫面、角色那一句）只在 commit 裡交出去，作廢也排同一把鎖。
+/// 交出去那一段只存一個小檔、送兩個事件：不連線、不掃本機用量目錄，系統匣全停才
+/// 不會排在一次查詢後面。結果和鎖的先後由桌面 crate 自己的測試量；這裡守的是三個
+/// 呼叫端都從同一個出口送，而且那個出口真的在鎖裡被呼叫。
+#[test]
+fn a_usage_result_goes_out_only_inside_the_hand_over_lock() {
+    let commit = usage_body("commit");
+    let lock = commit.find("letcommit=runtime.commit.lock()").unwrap();
+    let check = commit.find("!=expected_generation{returnNone;}").unwrap();
+    let save = commit.find("store.save(dir)").unwrap();
+    assert!(lock < check && check < save, "{commit}");
+    assert_eq!(
+        commit.matches("!=expected_generation").count(),
+        1,
+        "{commit}"
+    );
+    for slow in [
+        ".transition",
+        "refresh_board(",
+        "PublicStatusClient",
+        "read_view(",
+        "view_after_invalidation(",
+        "scan_configured(",
+        "ConfiguredSessionAdapter",
+        "DedupStore::load(",
+    ] {
+        assert!(!commit.contains(slow), "{slow}");
+    }
+    // 交回去的結果帶著那把鎖；呼叫端在放掉它之前交給畫面。
+    let normalized_usage = normalized(USAGE);
+    let (_, committed) = normalized_usage
+        .split_once("struct Committed<'a> {")
+        .unwrap();
+    let (committed, _) = committed.split_once("\n}").unwrap();
+    assert!(
+        committed.contains("_commit: MutexGuard<'a, ()>,"),
+        "{committed}"
+    );
+    assert!(committed.contains("_held: Held<'a>,"), "{committed}");
+    let refresh = usage_body("refresh_blocking");
+    assert!(
+        refresh.contains(
+            "Some(committed)=>{publish(&committed.view,committed.reaction.as_ref());committed.view}"
+        ),
+        "{refresh}"
+    );
+    assert!(!refresh.contains(".commit.lock()"));
+    assert!(!usage_body("query").contains(".commit"));
+
+    // main.rs：角色那一句只從 `publish_usage` 送，三個呼叫端都把它交給 refresh_blocking。
+    let publish = body("publish_usage");
+    for event in ["\"usage-status-changed\"", "\"usage-reset-reaction\""] {
+        assert!(publish.contains(event), "{event}");
+    }
+    assert_eq!(MAIN.matches("\"usage-reset-reaction\"").count(), 1);
+    let main = normalized(MAIN);
+    let calls: Vec<_> = main
+        .split("usage_status::refresh_blocking(")
+        .skip(1)
+        .map(|call| call.split_once(");").unwrap().0)
+        .collect();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    for call in calls {
+        assert!(call.contains("publish_usage(&"), "{call}");
+    }
+}
+
+/// `publish_usage` 在 commit 裡送事件，系統匣全停（主執行緒）會等那把鎖。Tauri 從
+/// 背景執行緒送事件只是丟進 event loop；開了 `tracing` feature，`eval` 改成等主執行緒
+/// 回話，兩邊就互等。要開它，先把事件移出鎖外。
+#[test]
+fn tauri_events_from_a_worker_do_not_wait_for_the_main_thread() {
+    let lock = normalized(DESKTOP_LOCK);
+    let runtimes: Vec<_> = lock
+        .split("[[package]]")
+        .filter(|package| package.contains("\nname = \"tauri-runtime-wry\"\n"))
+        .collect();
+    assert_eq!(runtimes.len(), 1, "前提：鎖檔裡恰好一份 tauri-runtime-wry");
+    let (_, dependencies) = runtimes[0].split_once("dependencies = [").unwrap();
+    let (dependencies, _) = dependencies.split_once(']').unwrap();
+    assert!(dependencies.contains("\"wry\""), "前提：讀到的是依賴清單");
+    assert!(!dependencies.contains("\"tracing\""), "{dependencies}");
 }
 
 /// 沒標 `(async)` 的 command 在主執行緒上跑；它一等連線，系統匣就整個不會動。
@@ -148,13 +239,13 @@ fn a_usage_settings_save_writes_in_order_then_waits_before_it_answers() {
         assert!(!queue.contains(early), "{early}");
     }
 
-    // 排到自己才讀狀態檔，而且一路握到結束：前一趟存回去的結果才算得進來。
-    let refresh = usage_body("refresh_blocking");
+    // 排到自己才讀狀態檔，而且一路握到交完：前一趟存回去的結果才算得進來。
+    let query = usage_body("query");
     assert!(
-        once(&refresh, "let_admission=runtime.admission.lock()")
-            < once(&refresh, "DedupStore::load(")
+        once(&query, "let_admission=runtime.admission.lock()") < once(&query, "DedupStore::load(")
     );
-    assert!(!refresh.contains("drop(_admission"));
+    assert!(!query.contains("drop(_admission"));
+    assert!(query.contains("held:Held{_admission,_admit}"), "{query}");
 }
 
 /// 被作廢的查詢交回畫面之前要重問全停：作廢它的可能正是全停，也可能只是設定頁存檔。
@@ -162,18 +253,36 @@ fn a_usage_settings_save_writes_in_order_then_waits_before_it_answers() {
 /// 所以用數的：每一處世代檢查後面接的回傳，都是重問的那一支。
 #[test]
 fn an_invalidated_usage_query_asks_the_stop_state_again_before_it_answers() {
-    let refresh = usage_body("refresh_blocking");
-    let checks: Vec<_> = refresh.match_indices("!=expected_generation").collect();
-    // 真的掃到了：進場、排到之後、連線前兩處、連線中的停止條件、連線後。
-    assert_eq!(checks.len(), 6, "{refresh}");
+    let query = usage_body("query");
+    let checks: Vec<_> = query.match_indices("!=expected_generation").collect();
+    // 真的掃到了：進場、排到之後、連線前兩處、連線中的停止條件。
+    assert_eq!(checks.len(), 5, "{query}");
+    let mut answered = 0;
     for (at, _) in checks {
-        let (_, answer) = refresh[at..].split_once("returnOk((").unwrap();
+        let rest = &query[at..];
+        // 連線中的停止條件只讓連線停下來；結果算不算數，由 commit 再問一次。
+        if rest.starts_with("!=expected_generation});") {
+            continue;
+        }
+        let (_, answer) = rest.split_once("returnQueried::Answered(").unwrap();
         assert!(
             answer.starts_with("view_after_invalidation(runtime,data_dir,stopped)"),
             "{}",
             answer.chars().take(80).collect::<String>()
         );
+        answered += 1;
     }
+    assert_eq!(answered, 4, "{query}");
+    // 連線後那一次在 commit 裡問；作廢了就什麼都不交，回去重問全停再畫。
+    assert!(usage_body("commit").contains("!=expected_generation{returnNone;}"));
+    let refresh = usage_body("refresh_blocking");
+    let (_, invalidated) = refresh.split_once("None=>{").unwrap();
+    assert!(
+        invalidated.starts_with(
+            "letview=view_after_invalidation(runtime,data_dir,stopped);publish(&view,None);view}"
+        ),
+        "{invalidated}"
+    );
     let view = usage_body("view_after_invalidation");
     for step in [
         "stopped||data_dir.is_some_and(sister_hands::master_stop::is_stopped)",
@@ -192,6 +301,9 @@ fn a_crlf_checkout_is_read_the_same_as_an_lf_one() {
         (MAIN, "usage_public_status_set"),
         (USAGE, "save_in_order"),
         (USAGE, "wait_for_transport"),
+        (USAGE, "query"),
+        (USAGE, "commit"),
+        (MAIN, "publish_usage"),
     ] {
         let lf = normalized(source);
         let crlf = lf.replace('\n', "\r\n");
