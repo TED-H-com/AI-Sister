@@ -1245,11 +1245,21 @@ impl CliOutput {
         }
     }
 
+    /// 行程樹收掉之後，兩條 reader 合計最多再等這麼久。
+    ///
+    /// Unix 的 reader 自己在 200 ms 後放手，碰不到這條線。這條線是替沒有 `poll`
+    /// 的平台守的：Windows 上 `ReadFile` 收不回來，而管線若還握在 Job 以外的行程
+    /// 手上就永遠不會 EOF。那個行程不屬於這次呼叫，全停不能跟著它等。
+    const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+    /// 呼叫前要先收掉行程樹：這裡不再等還活著的 CLI 把話說完。
     pub fn finish(self) -> Result<(String, String), String> {
         self.stop.cancel();
-        fn join(thread: std::thread::JoinHandle<Result<String, String>>) -> Result<String, String> {
-            thread.join().map_err(|_| "讀取 CLI 回覆中斷".to_owned())?
-        }
+        let deadline = Instant::now() + Self::CLOSE_GRACE;
+        let join = |thread| match join_until(thread, deadline) {
+            Some(joined) => joined.map_err(|_| "讀取 CLI 回覆中斷".to_owned())?,
+            None => Err("CLI 結束後回覆管線仍未關閉".to_owned()),
+        };
         let stdout = self.stdout.map(join).transpose();
         let stderr = self.stderr.map(join).transpose();
         if let Some(error) = self.failed {
@@ -1257,6 +1267,21 @@ impl CliOutput {
         }
         Ok((stdout?.unwrap_or_default(), stderr?.unwrap_or_default()))
     }
+}
+
+/// 等一條執行緒到 `deadline` 為止。逾時回 `None`，執行緒留在原地不收：它卡在一個
+/// 叫不回來的系統呼叫裡，等它就是讓呼叫端一起卡住。
+fn join_until<T>(
+    thread: std::thread::JoinHandle<T>,
+    deadline: Instant,
+) -> Option<std::thread::Result<T>> {
+    while !thread.is_finished() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Some(thread.join())
 }
 
 #[cfg(unix)]
@@ -3165,6 +3190,50 @@ while not (root/'release').exists():
         .expect_err("被叫停的寫入不能回報整份送完");
         assert_eq!(sink.0, 2, "叫停之後還多寫了");
         assert_eq!(written, 2);
+    }
+
+    #[test]
+    fn join_until_leaves_a_stuck_thread_at_the_deadline_and_collects_a_finished_one() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        // 卡住的這一條自己最多等一分鐘。`join_until` 若不看期限，會陪它等完再回
+        // `Some`，底下那條斷言就會失敗，而不是讓整場測試掛著。
+        let stuck = std::thread::spawn(move || {
+            let _ = wait.recv_timeout(Duration::from_secs(60));
+            7
+        });
+        let outcome = join_until(stuck, Instant::now() + Duration::from_millis(100));
+        assert!(outcome.is_none(), "過了期限還在等一條沒結束的執行緒");
+        drop(release);
+
+        let done = std::thread::spawn(|| 7);
+        let outcome = join_until(done, Instant::now() + Duration::from_secs(60));
+        assert_eq!(outcome.map(|joined| joined.ok()), Some(Some(7)));
+    }
+
+    /// 寫入端握在行程樹以外的行程手上：它不會被這次呼叫收掉，管線也就不會 EOF。
+    /// Unix 的 reader 自己放手；Windows 的 `ReadFile` 叫不回來，靠 `finish` 的期限。
+    #[test]
+    fn a_reply_pipe_held_outside_the_process_tree_cannot_keep_finish_waiting() {
+        let mut holder = Command::new("python3")
+            .args(["-c", "import time; time.sleep(60)"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pipes = CliOutput::start(holder.stdout.take(), None);
+
+        let finished = pipes.finish();
+
+        // 先確認這一場真的測到「管線還開著」：握著它的行程在 finish 回來時還活著。
+        let holder_alive = holder.try_wait().unwrap().is_none();
+        let _ = holder.kill();
+        let _ = holder.wait();
+        assert!(holder_alive, "握著管線的行程自己結束了");
+        assert_eq!(
+            finished.expect_err("沒有 EOF 的管線不能算收到回覆"),
+            "CLI 結束後回覆管線仍未關閉"
+        );
     }
 
     #[cfg(unix)]
