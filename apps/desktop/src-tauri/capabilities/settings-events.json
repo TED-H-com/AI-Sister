@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "settings-events",
+  "description": "設定頁多一件事：收這支程式自己送出的事件，在用量、全停、角色素材與朗讀設定從別處改變時重讀。只准 listen，不准 emit。事件的 listen 是 core:event 的指令，受 ACL 管；少了這一張，設定頁的每一個 listen 都會被拒絕，畫面要重開設定頁才會更新。其他三扇輔助視窗沒有在聽事件，所以不在這張表上。",
+  "windows": ["settings"],
+  "permissions": ["core:event:allow-listen"]
+}

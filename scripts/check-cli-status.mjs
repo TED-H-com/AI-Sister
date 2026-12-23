@@ -330,6 +330,81 @@ check('stopped-board-view-before-config-failure', stoppedView.el('[data-cli-boar
 check('stopped-outbound-preserves-measured-count', stoppedView.el('[data-cli-outbound]').textContent.includes('3 趟'));
 check('ipc-failure-outbound-can-retry', failed.el('[data-cli-outbound]').textContent.includes('請重新查詢'));
 check('ipc-failure-board-can-retry', failed.el('[data-cli-board]').textContent.includes('重新查詢'));
+// 全停狀態：系統匣每 5 秒送一次目前的狀態。只有進入全停那一下停掉查詢，離開全停那一下只重讀看板。
+{
+  const results = [{id:'claude',status:'已登入（oauth）'},{id:'codex',status:'已登入（ChatGPT）'},{id:'grok',status:'已安裝'},{id:'gemini',status:'未安裝'}];
+  let boardView = {generation:1,config_readable:true,enabled:false};
+  let probe = () => results;
+  const s = boot({cli_status_read:() => probe(), cli_status_outbound:2, usage_status_read:() => typeof boardView === 'function' ? boardView() : boardView});
+  const count = name => s.calls.filter(c => c[0] === name).length;
+  const stopEvent = phase => s.events['master-stop-changed']({payload:phase});
+  s.el('[data-cli-status]').open = true; s.el('[data-cli-status]').handlers.toggle(); await tick();
+  check('stop-phase-premise-results-painted', s.rows().includes('已登入（oauth）') && s.el('[data-cli-board]').textContent.includes('未開啟'));
+  stopEvent('clear'); stopEvent('clear'); await tick();
+  check('periodic-clear-keeps-panel', s.rows().includes('已登入（oauth）') && s.el('[data-cli-outbound]').textContent.includes('2 趟') &&
+    s.el('[data-cli-board]').textContent.includes('未開啟') && count('cli_status_cancel') === 0 && count('usage_status_read') === 1 && !s.el('[data-cli-refresh]').disabled);
+  // 查詢在路上時進入全停：停掉、晚到的結果不畫。
+  let finishProbe;
+  probe = () => new Promise(r => { finishProbe = r; });
+  s.el('[data-cli-refresh]').handlers.click({isTrusted:true}); await tick();
+  check('stop-phase-premise-probe-in-flight', typeof finishProbe === 'function' && s.rows().includes('查詢中'));
+  stopEvent('stopping'); await tick();
+  finishProbe([{id:'claude',status:'late account during stop'}]); await tick();
+  check('entering-stop-stops-and-cancels', s.rows().includes(rendererStopReason) && !s.rows().includes('late account during stop') && count('cli_status_cancel') === 1);
+  // 全停中他自己按重新查詢：同一個狀態再送一次，不把他剛查到的清掉。
+  probe = () => Promise.reject(rendererStopReason);
+  boardView = {generation:3,stopped:true,config_readable:true,enabled:true};
+  s.el('[data-cli-refresh]').handlers.click({isTrusted:true}); await tick();
+  check('stop-phase-premise-refresh-during-stop', s.el('[data-cli-board]').textContent === '公開看板已停止' && s.el('[data-cli-outbound]').textContent.includes('2 趟'));
+  stopEvent('stopping'); stopEvent('stopped'); stopEvent('stopped'); await tick();
+  check('repeated-stop-phase-keeps-what-he-asked', s.el('[data-cli-board]').textContent === '公開看板已停止' && s.el('[data-cli-outbound]').textContent.includes('2 趟') && count('cli_status_cancel') === 1);
+  // 全停中送到的運作中看板是全停之前的：不畫；停著的照畫。
+  s.events['usage-status-changed']({payload:{generation:9,config_readable:true,enabled:true,board_live:true,products:[{name:'Claude',reset:'confirmed'}]}});
+  check('live-board-during-stop-not-painted', s.el('[data-cli-board]').textContent === '公開看板已停止');
+  s.events['usage-status-changed']({payload:{generation:4,stopped:true,config_readable:false}});
+  check('stopped-board-during-stop-painted', s.el('[data-cli-board]').textContent === '公開看板已停止' && boardView.generation < 4);
+  // 離開全停：只重讀看板這一行，不重新查 CLI。
+  boardView = {generation:5,config_readable:true,enabled:true,board_live:true,products:[{name:'Claude',reset:'none'}]};
+  const probesBefore = count('cli_status_read');
+  const readsBefore = count('usage_status_read');
+  stopEvent('clear'); await tick();
+  check('leaving-stop-rereads-board-only', count('usage_status_read') === readsBefore + 1 && count('cli_status_read') === probesBefore &&
+    s.el('[data-cli-board]').textContent.includes('Claude：沒有已驗證重置事件'));
+  stopEvent('clear'); await tick();
+  check('periodic-clear-after-release-does-not-reread', count('usage_status_read') === readsBefore + 1);
+  // 解除之後運作中的看板照畫。
+  s.events['usage-status-changed']({payload:{generation:6,config_readable:true,enabled:true,board_live:true,products:[{name:'Claude',reset:'confirmed'}]}});
+  check('live-board-after-release-painted', s.el('[data-cli-board]').textContent.includes('Claude：已驗證重置'));
+  // 面板收著的時候進出全停：不讀。
+  s.el('[data-cli-status]').open = false; s.el('[data-cli-status]').handlers.toggle(); await tick();
+  const closedReads = count('usage_status_read');
+  stopEvent('stopping'); await tick(); stopEvent('clear'); await tick();
+  check('closed-panel-release-does-not-read', count('usage_status_read') === closedReads);
+  // 重讀沒讀到：說沒讀到，不留著全停那一句。
+  s.el('[data-cli-status]').open = true;
+  stopEvent('stopped'); await tick();
+  boardView = () => { throw new Error('IPC failed'); };
+  stopEvent('clear'); await tick();
+  check('release-reread-failure-says-so', s.el('[data-cli-board]').textContent === '公開看板：問不到；請重新查詢');
+  check('stop-phase-ignores-unknown-payload', (() => { const before = s.rows(); stopEvent('paused'); stopEvent(null); return s.rows() === before; })());
+}
+// 讀取的回覆比之後送到的事件舊：扣住真的讀取，等事件畫上去才放行，舊的不畫。
+{
+  let finishRead;
+  const r = boot({cli_status_read:[], cli_status_outbound:0, usage_status_read:() => new Promise(done => { finishRead = done; })});
+  r.el('[data-cli-status]').open = true; r.el('[data-cli-status]').handlers.toggle(); await tick();
+  check('read-reply-premise-read-held', typeof finishRead === 'function');
+  r.events['usage-status-changed']({payload:{generation:5,config_readable:true,enabled:false}});
+  check('read-reply-premise-event-painted', r.el('[data-cli-board]').textContent.includes('未開啟'));
+  finishRead({generation:3,config_readable:true,enabled:true,board_live:true,products:[{name:'Claude',reset:'confirmed'}]}); await tick();
+  check('older-read-reply-not-painted', r.el('[data-cli-board]').textContent.includes('未開啟') && !r.el('[data-cli-board]').textContent.includes('Claude'));
+  let finishSame;
+  const t = boot({cli_status_read:[], cli_status_outbound:0, usage_status_read:() => new Promise(done => { finishSame = done; })});
+  t.el('[data-cli-status]').open = true; t.el('[data-cli-status]').handlers.toggle(); await tick();
+  t.events['usage-status-changed']({payload:{generation:5,config_readable:true,enabled:false}});
+  finishSame({generation:5,config_readable:true,enabled:true,board_live:true,products:[{name:'Claude',reset:'confirmed'}]}); await tick();
+  check('same-generation-read-reply-painted', t.el('[data-cli-board]').textContent.includes('Claude：已驗證重置'));
+}
 // Feed the production runner's real timeout result to the shipped renderer.
 const native = spawnSync('cargo', ['test', '-p', 'sister-core', '--test', 'desktop_cli_status', 'actual_timeout_is_unknown', '--', '--nocapture'], { encoding: 'utf8', timeout: 120_000 });
 process.stdout.write(native.stdout ?? '');

@@ -11,6 +11,9 @@ let generation = 0;
 let busy = false;
 // 畫過的看板裡最新的原生世代。事件和讀取的回覆走不同的路，晚到的舊畫面不畫。
 let boardGeneration = -1;
+// 系統匣送來的全停狀態。系統匣每 5 秒送一次目前的狀態，所以只看進出全停那一下。
+let stopPhase = null;
+const isStopPhase = phase => phase === 'stopping' || phase === 'stopped' || phase === 'uncertain';
 function bubbleVisible() {
   return document.body.classList.contains('has-hits') ||
     document.body.classList.contains('has-consent-guide');
@@ -31,6 +34,8 @@ function failureReason(error) {
   return reason === '查詢已停止' ? reason : '問不到；請重新查詢';
 }
 function paintBoard(view) {
+  // 全停中送到的運作中看板是全停之前的，不畫。
+  if (isStopPhase(stopPhase) && !view?.stopped) return;
   if (Number.isSafeInteger(view?.generation)) {
     if (view.generation < boardGeneration) return;
     boardGeneration = view.generation;
@@ -108,6 +113,24 @@ new MutationObserver(() => {
 window.__TAURI__?.event?.listen?.('usage-status-changed', event => {
   if (panel.open) paintBoard(event.payload);
 });
-window.__TAURI__?.event?.listen?.('master-stop-changed', () => {
-  void stop().catch(() => {});
+// 解除全停不會另外送用量事件；面板開著的話只重讀看板這一行，不重新查 CLI。
+async function rereadBoard() {
+  if (!invoke || !panel.open || bubbleVisible()) return;
+  const current = generation;
+  const valid = () => current === generation && panel.open && !bubbleVisible();
+  try {
+    const view = await invoke('usage_status_read');
+    if (valid()) paintBoard(view);
+  } catch (error) {
+    if (valid()) board.textContent = `公開看板：${failureReason(error)}`;
+  }
+}
+window.__TAURI__?.event?.listen?.('master-stop-changed', event => {
+  const phase = event?.payload;
+  if (phase !== 'clear' && !isStopPhase(phase)) return;
+  const was = stopPhase;
+  stopPhase = phase;
+  // 進入全停：停掉這一頁的查詢。離開全停：重讀看板。其餘是同一個狀態的重送。
+  if (isStopPhase(phase) && !isStopPhase(was)) void stop().catch(() => {});
+  else if (phase === 'clear' && isStopPhase(was)) void rereadBoard();
 });

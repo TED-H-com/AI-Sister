@@ -1385,7 +1385,10 @@ struct MasterStopJob {
 
 fn run_master_stop_job(job: MasterStopJob) {
     let stopping_app = job.app.clone();
+    let observed = std::cell::Cell::new(false);
+    let observed_ref = &observed;
     let result = set_master_stop_with_observer(job.data_dir.as_deref(), job.action, move || {
+        observed_ref.set(true);
         let on_main = stopping_app.clone();
         if stopping_app
             .run_on_main_thread(move || refresh_tray(&on_main))
@@ -1393,16 +1396,16 @@ fn run_master_stop_job(job: MasterStopJob) {
         {
             tracing::error!("全停已開始排乾，但 tray 主迴圈已經結束，無法顯示 Stopping");
         }
-        // 全停已經寫下，才交用量的樣子：排乾要等進行中的工作，不等這一份。
-        let usage_app = stopping_app.clone();
-        if std::thread::Builder::new()
-            .name("usage-stopped".into())
-            .spawn(move || publish_usage_after_stop(&usage_app))
-            .is_err()
-        {
-            publish_usage_after_stop(&stopping_app);
-        }
+        // 全停已經寫下，才交用量的樣子；在這條 worker 上交完才開始排乾。解除全停排在
+        // 這個工作後面，所以全停的樣子不會在解除之後才送到。它只等正在交的那一趟
+        // （一個小狀態檔加兩個事件），再讀一次現在的樣子。
+        publish_usage_after_stop(&stopping_app);
     });
+    // 全停沒走到寫下那一步就失敗了：按下的那一刻已經作廢了進行中的查詢，這裡交現在的
+    // 樣子，畫面不會停在作廢之前那一份。
+    if matches!(job.action, MasterStopAction::Engage) && !observed.get() {
+        publish_usage_after_stop(&job.app);
+    }
     let on_main = job.app.clone();
     if job
         .app
@@ -1429,6 +1432,12 @@ fn dispatch_master_stop_menu(app: &tauri::AppHandle, menu_id: &str) {
         return;
     };
     let shell = app.state::<Shell>();
+    if matches!(action, MasterStopAction::Engage) {
+        // 按下的那一刻就讓進行中的用量查詢作廢。只讓世代前進、不拿鎖，排在全停前面也
+        // 不會讓它晚。排在後面的話，全停寫下之後交全停樣子的那一方可能已經作廢、讀好
+        // 畫面，再被這一下作廢掉，全停的樣子就交不出去。
+        usage_status::void_now(&shell.usage);
+    }
     // 先排進去：排在它前面的步驟只要會等，全停就跟著晚。
     let queued = master_stop_queue()
         .send(MasterStopJob {
@@ -1439,7 +1448,6 @@ fn dispatch_master_stop_menu(app: &tauri::AppHandle, menu_id: &str) {
         .is_ok();
     if matches!(action, MasterStopAction::Engage) {
         shell.cli_status.cancel();
-        void_usage_for_stop(app);
     }
     if !queued {
         finish_master_stop_menu(
@@ -1449,26 +1457,11 @@ fn dispatch_master_stop_menu(app: &tauri::AppHandle, menu_id: &str) {
     }
 }
 
-/// 按下全停，進行中的用量查詢當場作廢。在背景執行緒上做：作廢排在「正在交出結果」
-/// 那一段後面，那一段會寫狀態檔，主執行緒不等它。全停的樣子等全停真的寫下才交
-/// （[`publish_usage_after_stop`]）。
-fn void_usage_for_stop(app: &tauri::AppHandle) {
-    let worker = app.clone();
-    let spawned = std::thread::Builder::new()
-        .name("usage-stop".into())
-        .spawn(move || {
-            usage_status::discard_in_flight(&worker.state::<Shell>().usage);
-        });
-    if spawned.is_err() {
-        usage_status::discard_in_flight(&app.state::<Shell>().usage);
-    }
-}
-
 /// 全停寫下之後交出用量現在的樣子。設定頁因為這個事件重讀的時候，讀得到全停。
 ///
-/// 從背景執行緒送：和先前排進佇列、還沒送到的舊畫面與角色那一句排在同一條佇列，
-/// 排在它們後面。主執行緒上送的事件當場就進畫面，會插到它們前面，全停的樣子先到、
-/// 舊畫面後到。先作廢一次：拿到的世代之後，比它舊的畫面都不會再交。
+/// 在全停的 worker 上送，不在主執行緒上：和先前排進佇列、還沒送到的舊畫面與角色那一句
+/// 排在同一條佇列，排在它們後面。主執行緒上送的事件當場就進畫面，會插到它們前面，全停的
+/// 樣子先到、舊畫面後到。先作廢一次：拿到的世代之後，比它舊的畫面都不會再交。
 fn publish_usage_after_stop(app: &tauri::AppHandle) {
     let shell = app.state::<Shell>();
     let generation = usage_status::discard_in_flight(&shell.usage);
@@ -6296,8 +6289,8 @@ fn usage_is_stopped(shell: &Shell) -> bool {
     )
 }
 
-/// 用量事件的唯一出口。`usage_status` 握著 commit 呼叫它（交結果，或
-/// `publish_current`），作廢會排在它後面，所以這裡只送事件：Tauri 從背景執行緒送事件
+/// 用量事件的唯一出口。`usage_status` 握著 commit 呼叫它（交結果、`publish_current`
+/// 或 `answer`），作廢會排在它後面，所以這裡只送事件：Tauri 從背景執行緒送事件
 /// 只是丟進 event loop，不等主執行緒。呼叫它的都不在主執行緒上：主執行緒送的事件
 /// 當場進畫面，會插到已經排進佇列的舊畫面前面。
 fn publish_usage(
@@ -6427,20 +6420,24 @@ fn usage_public_status_set(
             local_sessions_dir,
         )
     })?;
-    if saved == usage_status::Saved::Superseded {
+    let generation = match saved {
         // 這一筆是舊值，沒有寫：回現在的樣子。
-        return Ok(usage_status::read_view(
-            &shell.usage,
-            shell.data_dir.as_deref(),
-            usage_is_stopped(&shell),
-        ));
-    }
+        usage_status::Saved::Superseded => {
+            return Ok(usage_status::read_view(
+                &shell.usage,
+                shell.data_dir.as_deref(),
+                usage_is_stopped(&shell),
+            ));
+        }
+        usage_status::Saved::Written(generation) => generation,
+    };
     // 等連線結束才回答。少了這一步，被作廢的那一趟會在「已關閉」回給使用者之後才
     // 連出去。
     usage_status::wait_for_transport(&shell.usage);
+    // 這一筆從頭到尾用存檔最後一次作廢拿到的世代：之後別的存檔或全停一作廢，這一筆
+    // 就交不出去。全停狀態等完連線才問。
     let stopped = usage_is_stopped(&shell);
     if enabled.get() && !stopped {
-        let generation = shell.usage.generation.load(Ordering::Acquire);
         let data_dir = shell.data_dir.clone();
         let reason = sister_usage::refresh_reason_for_settings_save(was_enabled.unwrap_or(false));
         return Ok(usage_status::refresh_blocking(
@@ -6452,9 +6449,8 @@ fn usage_public_status_set(
             publish_usage(&app),
         ));
     }
-    let generation = shell.usage.generation.load(Ordering::Acquire);
     let view = usage_status::read_view(&shell.usage, shell.data_dir.as_deref(), stopped);
-    usage_status::publish_current(&shell.usage, generation, &view, publish_usage(&app));
+    let view = usage_status::answer(&shell.usage, generation, view, publish_usage(&app));
     Ok(view)
 }
 

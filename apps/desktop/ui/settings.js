@@ -1950,6 +1950,8 @@ let usageStatus = null;
 // 畫過的用量畫面裡最新的世代。原生端每作廢一次就前進一代；被作廢的那一趟交回的畫面
 // 標著它開始時的世代。
 let usageGenerationShown = -1;
+// 系統匣最後送來的全停狀態；還沒收到是 null。
+let usageStopPhase = null;
 
 function formatUtcStamp(ms) {
   if (typeof ms !== "number" || !Number.isFinite(ms)) return "";
@@ -2014,18 +2016,20 @@ function paintUsage(raw, actionError = "", { answersQuery = false } = {}) {
   if (el.usageLocalDir && typeof raw?.local_sessions_dir === "string") {
     el.usageLocalDir.value = raw.local_sessions_dir;
   }
-  if (el.usageRefresh) el.usageRefresh.disabled = raw?.enabled !== true || raw?.stopped === true;
+  paintUsageRefresh();
   el.usageState.classList.remove("bad", "ok");
   let message;
   if (actionError) {
     el.usageState.classList.add("bad");
     message = actionError;
+    if (raw?.stopped === true) message += "\n全停中，公開看板不會連線。";
   } else if (!raw?.config_readable) {
     el.usageState.classList.add("bad");
     message =
       typeof raw?.config_error === "string" && raw.config_error !== ""
         ? raw.config_error
         : "用量設定讀不出來。";
+    if (raw?.stopped === true) message += "\n全停中，公開看板不會連線。";
   } else if (raw.stopped) {
     message = "全停中，公開看板不會連線。";
     if (typeof raw.config_error === "string" && raw.config_error !== "") {
@@ -2140,6 +2144,17 @@ function paintUsage(raw, actionError = "", { answersQuery = false } = {}) {
   el.usageBoard.textContent = rows.join("\n");
 }
 
+// 重新查詢鈕：看板開著、沒有全停、也沒有一趟重新查詢在路上才能按。全停也看系統匣送來的
+// 狀態：卡上那一份可能還沒重讀到全停。
+function paintUsageRefresh() {
+  if (!el.usageRefresh) return;
+  el.usageRefresh.disabled =
+    usageStatus?.enabled !== true ||
+    usageStatus?.stopped === true ||
+    (usageStopPhase !== null && usageStopPhase !== "clear") ||
+    usageQueriesUnsettled > 0;
+}
+
 // 這一頁的編號，整頁存活期間不變。原生端拿 (page, sequence) 認出同一頁比較舊的
 // 存檔：後面那筆已經排到過，舊的就不寫。所以每一下都立刻送出，不等前一筆回來；
 // 他關掉視窗時，最後一下已經送出去了，不是留在這一頁裡排隊。
@@ -2152,7 +2167,7 @@ let usageAnswered = 0;
 let usageSavesUnsettled = 0;
 // 存檔途中略過的重畫；最後一筆存檔回來後補讀一次。
 let usageReadOwed = false;
-// 還沒回來的重新查詢筆數。
+// 還沒回來的重新查詢筆數。一次只跑一趟，所以是 0 或 1。
 let usageQueriesUnsettled = 0;
 // 存檔或重新查詢途中收到的事件裡，最後交來的那一份畫面。都回來之後卡上就是這一份
 // 的話不補讀。
@@ -2273,8 +2288,12 @@ async function setUsageConfig(event) {
 
 async function refreshUsageBoard(event) {
   if (!isTrustedUserAction(event) || invoke === null) return;
+  // 一次只跑一趟。兩趟交錯的話，先按的那一下可能拿到後按那一下剛查完的冷卻快取，回來
+  // 把「這是即時結果」換成「這次沒有送出 GET」。
+  if (usageQueriesUnsettled > 0) return;
   const mark = usageReadMark();
   usageQueriesUnsettled++;
+  paintUsageRefresh();
   try {
     const raw = await invoke("usage_public_status_refresh");
     if (!usageReadMayPaint(mark)) return;
@@ -2286,6 +2305,7 @@ async function refreshUsageBoard(event) {
     paintUsage(usageStatus, `公開看板沒有查到：${String(err?.message ?? err)}`);
   } finally {
     usageQueriesUnsettled--;
+    paintUsageRefresh();
     settleUsageReads();
   }
 }
@@ -3362,6 +3382,26 @@ globalThis.__TAURI__?.event
     // 卡上已經是這一份：他剛才那一下自己的回聲，比回答晚到。
     if (sameUsageView(arrived, usageStatus)) return;
     void refreshUsage();
+  })
+  ?.catch?.(() => {});
+
+// 全停與解除全停（系統匣，或別的行程的 `sister stop-all`）不一定伴著用量事件。卡上講的
+// 和全停的狀態對不上才重讀；系統匣每 5 秒送一次同樣的狀態，對得上就不讀。
+const MASTER_STOP_PHASES = new Set(["clear", "stopping", "stopped", "uncertain"]);
+globalThis.__TAURI__?.event
+  ?.listen?.("master-stop-changed", (event) => {
+    const phase = event?.payload;
+    if (!MASTER_STOP_PHASES.has(phase)) return;
+    usageStopPhase = phase;
+    // 全停一發出，重新查詢鈕當場停用，不等重讀；解除全停等重讀畫出沒停才恢復。
+    paintUsageRefresh();
+    if (usageStatus === null) return;
+    if ((phase !== "clear") === (usageStatus.stopped === true)) return;
+    if (usageSavesUnsettled > 0 || usageQueriesUnsettled > 0) {
+      usageReadOwed = true;
+      return;
+    }
+    void refreshUsage(usageSaveFailure);
   })
   ?.catch?.(() => {});
 

@@ -74,37 +74,43 @@ fn tray_enqueues_stop_before_anything_that_can_wait() {
         .collect();
     assert_eq!(sends.len(), 1);
     let send = sends[0].0;
-    for call in ["shell.cli_status.cancel()", "void_usage_for_stop(app)"] {
-        let at = dispatch.find(call).unwrap_or_else(|| panic!("{call}"));
-        assert!(send < at, "{call} 排在全停前面");
+    let cancel = dispatch.find("shell.cli_status.cancel()").unwrap();
+    assert!(send < cancel, "取消 CLI 查詢排在全停前面");
+    // 系統匣這條路（主執行緒）對用量只做一件事：按下的那一刻讓世代前進。它不拿鎖，所以
+    // 可以排在全停前面；排在後面的話，全停寫下之後那一次作廢可能先跑完，再被它作廢。
+    // 讀畫面要讀檔，主執行緒送的事件又會插到佇列裡的舊畫面前面，等連線和存檔更不行。
+    let void = dispatch
+        .find("ifmatches!(action,MasterStopAction::Engage){usage_status::void_now(&shell.usage);}")
+        .unwrap_or_else(|| panic!("{dispatch}"));
+    assert!(void < send, "{dispatch}");
+    assert_eq!(dispatch.matches("usage_status::").count(), 1, "{dispatch}");
+    assert!(!dispatch.contains(".emit("));
+    let now = usage_body("void_now");
+    assert!(now.contains("crate::advance_generation(&runtime.generation,next_generation);"));
+    for wait in [".lock()", ".commit", ".saving", ".transition", "publish"] {
+        assert!(!now.contains(wait), "{wait}");
     }
-    // 系統匣這條路（主執行緒）不碰用量：作廢要等交結果那一段，讀畫面要讀檔，主執行緒
-    // 送的事件又會插到佇列裡的舊畫面前面。等連線和存檔更不行。
-    for call in ["usage_status::", ".emit("] {
-        assert!(!dispatch.contains(call), "{call}");
-    }
-    // 作廢在背景執行緒上做；開不了執行緒才當場作廢。這一步不交畫面。
-    let void = body("void_usage_for_stop");
-    let spawn = void.find(".spawn(move||{").unwrap();
-    let discards: Vec<_> = void
-        .match_indices("usage_status::discard_in_flight(")
-        .map(|(at, _)| at)
-        .collect();
-    let fallback = void.find("ifspawned.is_err(){").unwrap();
-    assert_eq!(discards.len(), 2, "{void}");
-    assert!(spawn < discards[0] && discards[0] < fallback && fallback < discards[1]);
-    for call in ["read_view(", "publish", ".emit("] {
-        assert!(!void.contains(call), "{call}");
-    }
-    // 全停寫下之後（pending observer）才交全停的樣子，也在背景執行緒上。
+    // 全停寫下之後（pending observer）才交全停的樣子：在全停的 worker 上、排乾之前交完，
+    // 所以排在它後面的解除全停不會比它早。全停沒走到那一步就失敗的話，收尾時交一次。
     let job = body("run_master_stop_job");
-    let (observer, _) = job
+    let (observer, after_observer) = job
         .split_once("set_master_stop_with_observer(job.data_dir.as_deref(),job.action,move||{")
         .map(|(_, rest)| rest.split_once("});").unwrap())
         .unwrap();
     assert!(
-        observer.contains(".spawn(move||publish_usage_after_stop(&usage_app)).is_err(){publish_usage_after_stop(&stopping_app);}"),
+        observer.starts_with("observed_ref.set(true);"),
         "{observer}"
+    );
+    assert!(
+        observer.ends_with("publish_usage_after_stop(&stopping_app);"),
+        "{observer}"
+    );
+    assert!(!observer.contains(".spawn("), "{observer}");
+    assert!(
+        after_observer.starts_with(
+            "ifmatches!(job.action,MasterStopAction::Engage)&&!observed.get(){publish_usage_after_stop(&job.app);}"
+        ),
+        "{after_observer}"
     );
     let after = body("publish_usage_after_stop");
     let steps = [
@@ -172,16 +178,27 @@ fn a_usage_result_goes_out_only_inside_the_hand_over_lock() {
     ] {
         assert!(committed.contains(field), "{committed}");
     }
-    // 三條路各交一次：結果在 commit 交回來的鎖裡交，其他兩條走 `publish_current`。
+    // 三條路各交一次：結果在 commit 交回來的鎖裡交，其他兩條走 `answer`，帶著這一趟的
+    // 世代回去。交結果之前問的是這一趟開始時抄下的世代：換成交的時候重讀一次，作廢就
+    // 擋不住它。
     let refresh = usage_body("refresh_blocking");
     for branch in [
-        "Queried::Answered(view)=>{publish_current(runtime,expected_generation,&view,publish);returnview;}",
+        "Queried::Answered(view)=>returnanswer(runtime,expected_generation,view,publish),",
+        "matchfetched.commit(runtime,stopped,expected_generation){",
         "Some(committed)=>{publish(&committed.view,committed.reaction.as_ref());committed.view}",
-        "None=>{letview=view_after_invalidation(runtime,data_dir,stopped,expected_generation);publish_current(runtime,expected_generation,&view,publish);view}",
+        "None=>{letview=view_after_invalidation(runtime,data_dir,stopped,expected_generation);answer(runtime,expected_generation,view,publish)}",
     ] {
         assert!(refresh.contains(branch), "{refresh}");
     }
     assert_eq!(refresh.matches("publish(").count(), 1, "{refresh}");
+    let answer = usage_body("answer");
+    let steps = [
+        answer.find("view.generation=generation;").unwrap(),
+        answer
+            .find("publish_current(runtime,generation,&view,publish);")
+            .unwrap(),
+    ];
+    assert!(steps.is_sorted() && answer.ends_with("view"), "{answer}");
     assert!(!refresh.contains(".commit.lock()"));
     assert!(!usage_body("query").contains(".commit"));
     let current = usage_body("publish_current");
@@ -205,6 +222,7 @@ fn a_usage_result_goes_out_only_inside_the_hand_over_lock() {
     let handed: Vec<_> = [
         "usage_status::refresh_blocking(",
         "usage_status::publish_current(",
+        "usage_status::answer(",
     ]
     .into_iter()
     .flat_map(|call| main.split(call).skip(1))
@@ -222,8 +240,9 @@ fn a_usage_result_goes_out_only_inside_the_hand_over_lock() {
 }
 
 /// `publish_usage` 在 commit 裡送事件。Tauri 從背景執行緒送事件只是丟進 event loop；
-/// 開了 `tracing` feature，`eval` 改成等主執行緒回話：commit 會握到主執行緒有空，主執行緒
-/// 上等 commit 的那一條（開不了執行緒時的作廢）就和它互等。要開它，先把事件移出鎖外。
+/// 開了 `tracing` feature，`eval` 改成等主執行緒回話：commit 會一路握到主執行緒有空，
+/// 排在 commit 後面的作廢、全停寫下之後交畫面的那一步都跟著等主執行緒。要開它，先把
+/// 事件移出鎖外。
 #[test]
 fn tauri_events_from_a_worker_do_not_wait_for_the_main_thread() {
     let lock = normalized(DESKTOP_LOCK);
@@ -238,12 +257,18 @@ fn tauri_events_from_a_worker_do_not_wait_for_the_main_thread() {
     assert!(!dependencies.contains("\"tracing\""), "{dependencies}");
 }
 
-/// 沒標 `(async)` 的 command 在主執行緒上跑；它一等連線，系統匣就整個不會動。
+/// 沒標 `(async)` 的 command 在主執行緒上跑；它一等連線，系統匣就整個不會動。它送的
+/// 用量事件也會當場進畫面，插到背景執行緒排進佇列、還沒送到的舊畫面前面。
 #[test]
 fn every_usage_command_that_waits_on_a_transport_runs_off_the_main_thread() {
     let found = commands_calling(MAIN, &WAITS_ON_TRANSPORT);
     assert_eq!(found.len(), 2, "{found:?}");
     for (signature, attribute) in found {
+        assert_eq!(attribute, "(async)]", "{signature}");
+    }
+    let publishing = commands_calling(MAIN, &["publish_usage("]);
+    assert_eq!(publishing.len(), 2, "{publishing:?}");
+    for (signature, attribute) in publishing {
         assert_eq!(attribute, "(async)]", "{signature}");
     }
 }
@@ -264,25 +289,35 @@ fn a_usage_settings_save_writes_in_order_then_waits_before_it_answers() {
     let written = once(&save, "})?;");
     let superseded = once(
         &save,
-        "ifsaved==usage_status::Saved::Superseded{returnOk(usage_status::read_view(",
+        "usage_status::Saved::Superseded=>{returnOk(usage_status::read_view(",
+    );
+    let own = once(
+        &save,
+        "usage_status::Saved::Written(generation)=>generation,",
     );
     let wait = once(&save, "usage_status::wait_for_transport(");
-    let branch = once(
-        &save,
-        "ifenabled.get()&&!stopped{letgeneration=shell.usage.generation.load(",
-    );
+    let stopped = once(&save, "letstopped=usage_is_stopped(&shell);");
+    let branch = once(&save, "ifenabled.get()&&!stopped{");
     let refresh = once(&save, "usage_status::refresh_blocking(");
     let closed = once(
         &save,
-        "letgeneration=shell.usage.generation.load(Ordering::Acquire);letview=usage_status::read_view(&shell.usage,shell.data_dir.as_deref(),stopped);usage_status::publish_current(&shell.usage,generation,&view,publish_usage(&app));Ok(view)",
+        "letview=usage_status::read_view(&shell.usage,shell.data_dir.as_deref(),stopped);letview=usage_status::answer(&shell.usage,generation,view,publish_usage(&app));Ok(view)",
     );
-    // 設定在排到之後才寫；沒寫的那一筆不等連線就回去；等完連線才分「開著」和「關了」
-    // 兩條路，所以關掉的那一條也等；兩條都等完才抄下自己那一趟的世代，關掉的那一條
-    // 讀完畫面在鎖裡交。
+    // 設定在排到之後才寫；沒寫的那一筆不等連線就回去；等完連線才問全停、才分「開著」
+    // 和「關了」兩條路，所以關掉的那一條也等；關掉的那一條讀完畫面在鎖裡交。
     let steps = [
-        ordered, write, written, superseded, wait, branch, refresh, closed,
+        ordered, write, written, superseded, own, wait, stopped, branch, refresh, closed,
     ];
     assert!(steps.is_sorted(), "{steps:?}");
+    // 兩條路都用存檔自己拿到的那一代：等完連線再讀一次世代的話，讀到的可能是後來那一筆
+    // 存檔或全停的，舊的這一筆就拿著別人的世代把舊畫面交出去。
+    assert!(!save.contains(".generation.load("), "{save}");
+    let (_, opened) = save.split_at(refresh);
+    let (opened, _) = opened.split_once("));").unwrap();
+    assert!(
+        opened.contains(",reason,generation,publish_usage(&app),"),
+        "{opened}"
+    );
     // 作廢只從 `save_in_order` 走。command 在等完之後自己再作廢一次的話，被作廢的是
     // 下一筆存檔的查詢。
     assert!(!save.contains("discard_in_flight("));
@@ -294,20 +329,47 @@ fn a_usage_settings_save_writes_in_order_then_waits_before_it_answers() {
         "if!saving.admit(ticket){returnOk(Saved::Superseded);}",
     );
     let discards: Vec<_> = queue
-        .match_indices("discard_in_flight(runtime);")
+        .match_indices("discard_in_flight(runtime)")
         .map(|(at, _)| at)
         .collect();
     assert_eq!(discards.len(), 2, "{queue}");
     let write = once(&queue, "write()?;");
-    let steps = [lock, refuse, discards[0], write, discards[1]];
+    // 回去的世代是寫完那一次作廢拿到的。
+    let answered = once(&queue, "Ok(Saved::Written(discard_in_flight(runtime)))");
+    let steps = [lock, refuse, discards[0], write, answered, discards[1]];
     assert!(steps.is_sorted(), "{steps:?}");
     // 鎖握到函式結束：中途放掉的話，寫完那一次作廢就落在鎖外。也不在鎖裡等連線。
     for early in ["drop(", ".transition", "wait_for_transport("] {
         assert!(!queue.contains(early), "{early}");
     }
 
-    // 排到自己才讀狀態檔，而且一路握到交完：前一趟存回去的結果才算得進來。
+    // 查詢的開頭排在存檔後面：握著存檔的鎖問世代、讀設定，再放掉。存檔在兩次作廢中間
+    // 寫設定，沒排在它後面的查詢會拿中間那一代、讀到還沒改的設定。
+    let start = usage_body("start_after_saves");
+    let steps = [
+        once(&start, "let_saving=runtime.saving.lock()"),
+        once(
+            &start,
+            "ifruntime.generation.load(Ordering::Acquire)!=expected_generation{returnNone;}",
+        ),
+        once(&start, "Some(start())"),
+    ];
+    assert!(steps.is_sorted(), "{start}");
     let query = usage_body("query");
+    let opening = once(
+        &query,
+        "letSome(loaded)=start_after_saves(runtime,expected_generation,||{",
+    );
+    for read in [
+        "sister_core::config::Config::default_path()",
+        "sister_core::config::Config::load(&path)",
+    ] {
+        let at = once(&query, read);
+        assert!(opening < at && at < once(&query, "})else{"), "{read}");
+    }
+    assert!(!query.contains(".saving"), "{query}");
+
+    // 排到自己才讀狀態檔，而且一路握到交完：前一趟存回去的結果才算得進來。
     assert!(
         once(&query, "let_admission=runtime.admission.lock()") < once(&query, "DedupStore::load(")
     );
@@ -321,9 +383,18 @@ fn a_usage_settings_save_writes_in_order_then_waits_before_it_answers() {
 #[test]
 fn an_invalidated_usage_query_asks_the_stop_state_again_before_it_answers() {
     let query = usage_body("query");
+    // 進場那一次在 `start_after_saves` 裡問；它說世代已經前進，回去的也是重問的那一支。
+    let (_, entry) = query.split_once("})else{").unwrap();
+    assert!(
+        entry.starts_with(
+            "returnQueried::Answered(view_after_invalidation(runtime,data_dir,stopped,expected_generation"
+        ),
+        "{}",
+        entry.chars().take(80).collect::<String>()
+    );
     let checks: Vec<_> = query.match_indices("!=expected_generation").collect();
-    // 真的掃到了：進場、排到之後、連線前兩處、連線中的停止條件。
-    assert_eq!(checks.len(), 5, "{query}");
+    // 真的掃到了：排到之後、連線前兩處、連線中的停止條件。
+    assert_eq!(checks.len(), 4, "{query}");
     let mut answered = 0;
     for (at, _) in checks {
         let rest = &query[at..];
@@ -342,7 +413,7 @@ fn an_invalidated_usage_query_asks_the_stop_state_again_before_it_answers() {
         );
         answered += 1;
     }
-    assert_eq!(answered, 4, "{query}");
+    assert_eq!(answered, 3, "{query}");
     // 連線後那一次在 commit 裡問；作廢了就什麼都不交，回去重問全停再畫。
     assert!(usage_body("commit").contains("!=expected_generation{returnNone;}"));
     let refresh = usage_body("refresh_blocking");
@@ -375,7 +446,9 @@ fn a_crlf_checkout_is_read_the_same_as_an_lf_one() {
         (USAGE, "commit"),
         (USAGE, "publish_current"),
         (MAIN, "publish_usage"),
-        (MAIN, "void_usage_for_stop"),
+        (USAGE, "void_now"),
+        (USAGE, "start_after_saves"),
+        (USAGE, "answer"),
         (MAIN, "publish_usage_after_stop"),
         (MAIN, "run_master_stop_job"),
     ] {
