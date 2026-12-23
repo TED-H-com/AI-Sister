@@ -1287,8 +1287,13 @@ impl Config {
         if !path.exists() {
             return Ok(Config::default());
         }
-        let text = std::fs::read_to_string(path)?;
-        let cfg: Config = toml::from_str(&text)?;
+        Self::parse(&std::fs::read_to_string(path)?)
+    }
+
+    /// 解開並檢查一份設定檔的內容。`load` 和 `reload` 共用這一段；檔案不在時
+    /// 各自怎麼答，不在這裡。
+    fn parse(text: &str) -> anyhow::Result<Config> {
+        let cfg: Config = toml::from_str(text)?;
         cfg.retention.check()?;
         cfg.brain.check()?;
         cfg.gatekeeper.check()?;
@@ -1312,14 +1317,24 @@ impl Config {
     /// 在 Windows 上編譯，開發機和 CI 都跑不到它。一條沒有人驗得到的隱私
     /// 規則，和沒有那條規則差別不大。
     pub fn reload(path: &Path) -> Reload {
+        Self::reload_reading(path, |path| std::fs::read_to_string(path))
+    }
+
+    fn reload_reading(path: &Path, read: impl FnOnce(&Path) -> io::Result<String>) -> Reload {
         // 存在性和讀取分兩步，因為它們該講的話不一樣：「檔案不見了」要提醒他
         // 真想回預設值就放一個空檔，「讀不出來」要把 TOML 的錯印出來。
         if !path.exists() {
             return Reload::Missing;
         }
-        match Self::load(path) {
-            Ok(fresh) => Reload::Fresh(Box::new(fresh)),
-            Err(e) => Reload::Broken(format!("{e:#}")),
+        // 兩步之間檔案可能被拿走，那時讀取回報的是「不在」。這裡自己讀、自己答，
+        // 不繞回 `load`：它對不在的檔案回預設值。
+        match read(path) {
+            Ok(text) => match Self::parse(&text) {
+                Ok(fresh) => Reload::Fresh(Box::new(fresh)),
+                Err(e) => Reload::Broken(format!("{e:#}")),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Reload::Missing,
+            Err(error) => Reload::Broken(error.to_string()),
         }
     }
 
@@ -1501,7 +1516,7 @@ impl Unsaved {
                 anyhow::Error::new(error).context("設定沒有儲存，原設定沒有改變")
             }
             Self::Interrupted(error) => {
-                anyhow::Error::new(error).context("設定只存了一部分；請再存一次")
+                anyhow::Error::new(error).context("設定沒有存完，設定檔已經被改寫")
             }
         }
     }
@@ -1707,7 +1722,21 @@ impl ConfigWriteLock {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options.open(lock_path)?;
+        let file = match options.open(&lock_path) {
+            Ok(file) => file,
+            // 這個目錄放不了鎖檔：鎖設定檔本身。放不了新檔的目錄裡也換不了檔，
+            // 被鎖住的就是接下來原地改寫的那一份。
+            #[cfg(unix)]
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied && !lock_path.exists() =>
+            {
+                match OpenOptions::new().read(true).write(true).open(path) {
+                    Ok(file) => file,
+                    Err(_) => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
         FileExt::lock(&file)?;
         Ok(Self { _file: file })
     }
@@ -2219,7 +2248,8 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, Unsaved::Interrupted(_)), "{error:?}");
         let message = error.into_error().to_string();
-        assert!(message.contains("只存了一部分"), "{message}");
+        assert!(message.contains("設定檔已經被改寫"), "{message}");
+        assert!(!message.contains("沒有改變"), "{message}");
         assert_ne!(std::fs::read(&path).unwrap(), original);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
@@ -2308,6 +2338,73 @@ mod tests {
         assert_eq!(Config::load(&target).unwrap().brain.command, "new");
         assert_eq!(target.metadata().unwrap().ino(), inode);
         assert_eq!(std::fs::read_dir(&sealed).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 這個檔案現在有沒有被別的 handle 鎖著。
+    #[cfg(unix)]
+    fn held_by_someone(file: &File) -> io::Result<bool> {
+        match FileExt::try_lock(file) {
+            Ok(()) => Ok(false),
+            Err(fs4::TryLockError::WouldBlock) => Ok(true),
+            Err(fs4::TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    /// 同一個情境，路徑直接指進那個目錄：連鎖檔都放不進去。存得進去，目錄裡沒有多出檔案，
+    /// 而且存檔期間鎖是掛在設定檔自己身上的。
+    #[cfg(unix)]
+    #[test]
+    fn config_in_a_directory_that_refuses_new_files_is_saved_without_a_lock_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = config_test_dir("sealed-direct");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, b"[brain]\ncommand = 'old'\n").unwrap();
+        let seal = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+        seal(0o500).unwrap();
+        if File::create(dir.join("probe")).is_ok() {
+            // root 不受目錄權限管，這個情境在它身上不存在。
+            seal(0o700).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let inode = path.metadata().unwrap().ino();
+
+        let mut locked_while_saving = None;
+        let saved = Config::update(&path, |config| {
+            let probe = File::open(&path)?;
+            locked_while_saving = Some(held_by_someone(&probe)?);
+            config.set_brain_cli_from_page("new".into(), vec![]);
+            Ok(())
+        });
+        let entries = std::fs::read_dir(&dir).unwrap().count();
+        seal(0o700).unwrap();
+        saved.unwrap();
+        assert_eq!(locked_while_saving, Some(true));
+        assert_eq!(Config::load(&path).unwrap().brain.command, "new");
+        assert_eq!(path.metadata().unwrap().ino(), inode);
+        assert_eq!(entries, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 鎖檔放得進去的目錄照舊用鎖檔：設定檔自己身上沒有鎖。
+    #[cfg(unix)]
+    #[test]
+    fn config_in_an_ordinary_directory_is_locked_through_the_sibling_lock_file() {
+        let dir = config_test_dir("sibling-lock");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, b"[brain]\ncommand = 'old'\n").unwrap();
+
+        let mut locked_while_saving = None;
+        Config::update(&path, |_| {
+            let probe = File::open(&path)?;
+            locked_while_saving = Some(held_by_someone(&probe)?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(locked_while_saving, Some(false));
+        assert!(dir.join("config.toml.write-lock").is_file());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2792,6 +2889,35 @@ mod tests {
             "如果 load 也不回預設值了，這條規則就沒有存在的必要，刪掉這個測試"
         );
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 編輯器先刪再寫，而且正好夾在「還在嗎」和讀取之間：答案仍然是「不在」。
+    /// 繞回 `load` 的話，這一刻拿到的是預設值，排除清單整份不見。
+    #[test]
+    fn a_file_removed_between_the_check_and_the_read_is_missing_not_defaults() {
+        let path =
+            std::env::temp_dir().join(format!("sister-reload-vanish-{}.toml", std::process::id()));
+        std::fs::write(&path, "[privacy]\nexcluded_apps = [\"thunderbird\"]\n").expect("write");
+
+        let mut read_ran = false;
+        let answer = Config::reload_reading(&path, |path| {
+            read_ran = true;
+            std::fs::remove_file(path)?;
+            std::fs::read_to_string(path)
+        });
+        // 前提：真的走到讀取那一步，檔案是在那之後才不見的。
+        assert!(read_ran);
+        assert!(matches!(answer, Reload::Missing), "{answer:?}");
+
+        // 對照組：讀得到的時候，同一支交出的是檔案裡那一份。
+        std::fs::write(&path, "[privacy]\nexcluded_apps = [\"thunderbird\"]\n").expect("write");
+        let Reload::Fresh(fresh) =
+            Config::reload_reading(&path, |path| std::fs::read_to_string(path))
+        else {
+            panic!("讀得到的設定檔要交出來");
+        };
+        assert_eq!(fresh.privacy.excluded_apps, ["thunderbird"]);
         let _ = std::fs::remove_file(&path);
     }
 
