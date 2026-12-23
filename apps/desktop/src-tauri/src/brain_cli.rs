@@ -39,6 +39,14 @@ struct ProviderView {
     installed: bool,
     version: Option<String>,
     selected: bool,
+    // 登入只能用這次偵測到的位置。已選用的版本則要跟「測試」用同一支。
+    can_connect: bool,
+    alternative: Option<AlternativeCli>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AlternativeCli {
+    version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,14 +102,26 @@ fn is_executable(path: &Path) -> bool {
     let Ok(meta) = path.metadata() else {
         return false;
     };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 == 0 {
-            return false;
+        use std::ffi::{CString, c_char, c_int};
+        use std::os::unix::ffi::OsStrExt;
+
+        const X_OK: c_int = 1;
+        unsafe extern "C" {
+            fn access(path: *const c_char, mode: c_int) -> c_int;
         }
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // 由系統依實際身分與群組判斷。呼叫期間 path 持有完整的 NUL 結尾字串。
+        unsafe { access(path.as_ptr(), X_OK) == 0 }
     }
-    meta.is_file()
+    #[cfg(not(unix))]
+    true
 }
 
 fn selected_missing(config: &sister_core::config::Config) -> bool {
@@ -125,7 +145,13 @@ pub fn read_view(config_path: &Path, state: &Arc<AtomicU8>) -> Result<BrainCliVi
 
     let handles: Vec<_> = BrainProvider::ALL
         .into_iter()
-        .map(|provider| std::thread::spawn(move || provider_view(provider, selected)))
+        .map(|provider| {
+            let saved = bridge
+                .as_ref()
+                .filter(|(id, _)| *id == provider)
+                .map(|(_, path)| path.clone());
+            std::thread::spawn(move || provider_view(provider, saved.as_deref()))
+        })
         .collect();
     let mut providers = Vec::with_capacity(BrainProvider::ALL.len());
     for (provider, handle) in BrainProvider::ALL.into_iter().zip(handles) {
@@ -135,6 +161,8 @@ pub fn read_view(config_path: &Path, state: &Arc<AtomicU8>) -> Result<BrainCliVi
             installed: false,
             version: None,
             selected: selected == Some(provider),
+            can_connect: false,
+            alternative: None,
         }));
     }
     Ok(BrainCliView {
@@ -146,17 +174,25 @@ pub fn read_view(config_path: &Path, state: &Arc<AtomicU8>) -> Result<BrainCliVi
     })
 }
 
-fn provider_view(provider: BrainProvider, selected: Option<BrainProvider>) -> ProviderView {
-    let executable = detect(provider);
-    let version = executable
-        .as_ref()
-        .and_then(|path| version_of(provider, path));
+fn provider_view(provider: BrainProvider, saved: Option<&Path>) -> ProviderView {
+    let detected = detect(provider);
+    let current = saved
+        .or(detected.as_deref())
+        .filter(|path| path.is_absolute() && is_executable(path));
+    let version = current.and_then(|path| version_of(provider, path));
+    let alternative = saved.zip(detected.as_deref()).and_then(|(saved, found)| {
+        (normalized_path_key(saved) != normalized_path_key(found)).then(|| AlternativeCli {
+            version: version_of(provider, found),
+        })
+    });
     ProviderView {
         id: provider.id(),
         label: provider.label(),
-        installed: executable.is_some(),
+        installed: current.is_some(),
         version,
-        selected: selected == Some(provider),
+        selected: saved.is_some(),
+        can_connect: detected.is_some(),
+        alternative,
     }
 }
 
@@ -554,6 +590,75 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn selected_version_follows_the_saved_executable_even_off_path() {
+        use std::os::unix::fs::PermissionsExt;
+        // 只改子行程的 PATH，其他並行測試仍用原本的環境。
+        const CHILD: &str = "SISTER_TEST_SAVED_CLI";
+        let Some(root) = std::env::var_os(CHILD) else {
+            let root = sister_core::provider_cli::PrivateWorkspace::create().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env(CHILD, root.path())
+                .env("PATH", root.path())
+                .env_remove("APPDATA")
+                .env_remove("USERPROFILE")
+                .env_remove("LOCALAPPDATA")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        };
+        let root = PathBuf::from(root);
+        let script = |name: &str, body: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let saved = script("saved", r#"[ "$1" = --version ] && echo codex-A"#);
+        let other = script("codex", r#"[ "$1" = --version ] && echo codex-B"#);
+        let bridge = script(
+            "sister",
+            r#"read -r prompt
+[ "$("$3" --version)" = codex-A ] && echo AI_SISTER_READY_7219"#,
+        );
+        let config_path = root.join("config.toml");
+        let mut config = sister_core::config::Config::default();
+        config.set_brain_cli_from_page(
+            bridge.to_string_lossy().into_owned(),
+            bridge_args(BrainProvider::Codex, &saved),
+        );
+        config.save(&config_path).unwrap();
+        let state = Arc::new(AtomicU8::new(JOB_IDLE));
+        let selected = || {
+            let result = test_selected(&config_path, begin(&state).unwrap()).unwrap();
+            assert!(!result.brain.selected_missing);
+            result
+                .brain
+                .providers
+                .into_iter()
+                .find(|p| p.selected)
+                .unwrap()
+        };
+        let with_other = selected();
+        std::fs::remove_file(other).unwrap();
+        let off_path = selected();
+        assert_eq!(with_other.version.as_deref(), Some("codex-A"));
+        assert_eq!(
+            serde_json::to_value(&with_other).unwrap()["alternative"]["version"],
+            "codex-B"
+        );
+        let off_path = serde_json::to_value(off_path).unwrap();
+        assert_eq!(off_path["version"], "codex-A");
+        assert_eq!(off_path["installed"], true);
+        assert_eq!(off_path["can_connect"], false);
+        assert!(off_path["alternative"].is_null());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_relative_path_or_non_executable_cannot_shadow_the_installed_cli() {
         use std::os::unix::fs::PermissionsExt;
         let relative = PathBuf::from(format!("cli-relative-{}", std::process::id()));
@@ -570,6 +675,53 @@ mod tests {
         assert!(blocked.is_none());
         assert!(unsafe_path.is_none());
         assert_eq!(found, Some(absolute.join("codex")));
+    }
+
+    #[test]
+    fn empty_candidate_does_not_shadow_a_working_cli() {
+        let root = sister_core::provider_cli::PrivateWorkspace::create().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let name = &candidate_names(BrainProvider::Codex)[0];
+        let empty = first.join(name);
+        let working = second.join(name);
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &working).unwrap();
+        std::fs::set_permissions(&empty, working.metadata().unwrap().permissions()).unwrap();
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        assert_eq!(
+            detect_in(BrainProvider::Codex, Some(&path), vec![]),
+            Some(working.canonicalize().unwrap())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_cannot_borrow_execute_permission_from_group_or_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = sister_core::provider_cli::PrivateWorkspace::create().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        for (directory, mode) in [(&first, 0o611), (&second, 0o700)] {
+            let file = directory.join("codex");
+            std::fs::write(&file, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        // root 仍可能執行第一支，依目前身分實際能啟動的結果判斷。
+        let expected = if Command::new(first.join("codex")).status().is_ok() {
+            &first
+        } else {
+            &second
+        };
+        assert_eq!(
+            detect_in(BrainProvider::Codex, Some(&path), vec![]),
+            Some(expected.join("codex").canonicalize().unwrap())
+        );
     }
 
     #[test]

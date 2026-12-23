@@ -95,6 +95,8 @@ function brainView(selected = null, { busy = false, custom = false } = {}) {
       installed: id !== "gemini",
       version: versions[id],
       selected: id === selected,
+      can_connect: id !== "gemini",
+      alternative: null,
     })),
   };
 }
@@ -1392,6 +1394,38 @@ console.log("⑯ᵈ 登入成功才獨立保存，不經頁尾 settings_write");
     gone.node("[data-brain-gemini-action]").disabled && gone.node("[data-brain-test]").disabled, gone.brainSay());
 }
 
+console.log("⑯ᵉ 目前的大腦和另找到的 CLI 分開顯示");
+{
+  const saved = brainView("codex");
+  const codex = saved.providers.find((provider) => provider.selected);
+  codex.version = "codex-A";
+  codex.alternative = { version: "codex-B" };
+  const p = await open({ brain: saved, cloud: true });
+  const status = p.node("[data-brain-codex-status]").textContent;
+  check("已選用顯示原版本，另列新位置的版本",
+    status.startsWith("已選用 · codex-A") && status.includes("另找到 codex-B") &&
+    p.node("[data-brain-codex-action]").textContent.includes("改用"), status);
+  await p.act("[data-brain-test]");
+  check("仍能測試原連線，沒有自動改用另一份", calls(p, "brain_cli_test").length === 1 &&
+    calls(p, "brain_cli_connect").length === 0 && p.brainSay().includes("測試通過"), p.invokes);
+
+  codex.can_connect = false;
+  codex.alternative = null;
+  const offPath = await open({ brain: saved, cloud: true });
+  const original = offPath.node("[data-brain-codex-status]").textContent;
+  check("原檔還在但 PATH 找不到時，已接好不會配上未安裝",
+    original === "已選用 · codex-A" && offPath.brainSay().includes("已接好") &&
+    !offPath.node("[data-brain-test]").disabled && offPath.node("[data-brain-codex-action]").disabled,
+    [original, offPath.brainSay()]);
+  codex.installed = false;
+  delete codex.can_connect;
+  delete codex.alternative;
+  const legacy = await open({ brain: saved, cloud: true });
+  check("選用中的卡片不會因偵測不到就顯示未安裝",
+    !legacy.node("[data-brain-codex-status]").textContent.includes("未安裝") &&
+    legacy.brainSay().includes("已接好"), legacy.brainSay());
+}
+
 console.log("⑰ 已選的大腦可以單獨測試");
 {
   const p = await open({ brain: brainView("grok") });
@@ -1451,6 +1485,95 @@ console.log("⑰ᶜ CLI 登入、測試、取消都只接受 trusted click");
     held.node("[data-brain-claude-status]").textContent,
   );
   check("取消結果沒有被正在取消覆蓋", held.brainSay().includes("登入已取消"), held.brainSay());
+}
+
+// 由測試逐份交回 IPC 回條，等這一輪 promise 都處理完才看畫面。
+function pendingBrainReply() {
+  let resolve, reject;
+  const promise = new Promise((ok, fail) => {
+    resolve = ok;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+const drainBrainReplies = () => new Promise((done) => setImmediate(done));
+
+console.log("⑰ᵈ 重連期間重讀，取消後要能再操作");
+{
+  const connect = pendingBrainReply();
+  let busy = false;
+  const p = await open({
+    brain: { ...brainView("codex"), selected_missing: true },
+    onBrainRead: (current) => ({ ...current, busy }),
+    onBrainConnect: () => {
+      busy = true;
+      return connect.promise;
+    },
+    onBrainCancel: () => true,
+  });
+  await p.act("[data-brain-codex-action]");
+  await p.reload();
+  check("重連中讀到忙碌，仍可取消", busy && calls(p, "brain_cli_read").length === 2 &&
+    p.node("[data-brain-claude-action]").disabled && !p.node("[data-brain-cancel]").hidden, p.invokes);
+  await p.act("[data-brain-cancel]");
+  check("先收到取消回條時仍在等登入結束", p.brainSay().includes("正在取消") &&
+    calls(p, "brain_cli_cancel").length === 1, p.brainSay());
+  busy = false;
+  connect.reject(new Error("登入已取消；原本的大腦沒有改"));
+  await drainBrainReplies();
+  check("重讀後取消會再取狀態，收起取消鍵並恢復重連",
+    calls(p, "brain_cli_read").length === 3 && p.node("[data-brain-cancel]").hidden &&
+    !p.node("[data-brain-codex-action]").disabled && !p.node("[data-brain-claude-action]").disabled &&
+    p.node("[data-brain-test]").disabled && p.brainSay().includes("登入已取消"), [p.brainSay(), p.invokes]);
+}
+
+console.log("⑰ᵉ 取消回條晚於登入結束");
+{
+  const connect = pendingBrainReply();
+  const cancel = pendingBrainReply();
+  const p = await open({
+    brain: brainView("claude"),
+    onBrainConnect: () => connect.promise,
+    onBrainCancel: () => cancel.promise,
+  });
+  await p.act("[data-brain-codex-action]");
+  await p.act("[data-brain-cancel]");
+  connect.reject(new Error("登入已取消；原本的大腦沒有改"));
+  await drainBrainReplies();
+  const final = p.brainSay();
+  check("取消回條還沒到就顯示登入結果", calls(p, "brain_cli_cancel").length === 1 &&
+    final.includes("登入已取消") && p.node("[data-brain-cancel]").hidden, final);
+  cancel.resolve(true);
+  await drainBrainReplies();
+  const say = p.node("[data-brain-say]");
+  check("晚到的取消回條不能蓋掉登入結果", p.brainSay() === final &&
+    say.classList.contains("bad") && !say.classList.contains("ok") &&
+    !p.node("[data-brain-test]").disabled, p.brainSay());
+}
+
+console.log("⑰ᶠ 測試完成後才收到重讀時的忙碌狀態");
+{
+  const test = pendingBrainReply();
+  const stale = pendingBrainReply();
+  let testing = false;
+  const p = await open({
+    brain: brainView("claude"),
+    onBrainRead: (current) => testing ? stale.promise : current,
+    onBrainTest: () => {
+      testing = true;
+      return test.promise;
+    },
+  });
+  await p.act("[data-brain-test]");
+  await p.reload();
+  testing = false;
+  test.resolve({ label: "Claude Code", brain: brainView("claude") });
+  await drainBrainReplies();
+  stale.resolve(brainView("claude", { busy: true }));
+  await drainBrainReplies();
+  check("過期的重讀不會鎖住測試或抹掉結果", calls(p, "brain_cli_read").length === 2 &&
+    p.brainSay().includes("測試通過") && !p.node("[data-brain-test]").disabled &&
+    p.node("[data-brain-cancel]").hidden, [p.brainSay(), p.invokes]);
 }
 
 console.log("⑱ 頁尾儲存不會用較早讀到的值蓋掉 CLI 選擇");

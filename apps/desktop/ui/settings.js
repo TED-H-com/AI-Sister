@@ -991,7 +991,9 @@ let cloudOk = null;
  */
 let watchingNow = "unreadable";
 let brainCliView = null;
-let brainCliBusy = false;
+let brainCliGeneration = 0;
+let brainCliRunning = false;
+let brainCliCancelling = false;
 let brainCliMessage = null;
 let brainCliMessageBad = false;
 let savedPersonaId = null;
@@ -2374,6 +2376,10 @@ function apply(s) {
 
 const BRAIN_PROVIDER_IDS = Object.freeze(["claude", "codex", "gemini", "grok"]);
 
+function canConnectBrainCli(provider) {
+  return provider?.can_connect ?? (provider?.installed === true);
+}
+
 function validBrainCliView(next) {
   if (
     !Array.isArray(next?.providers) ||
@@ -2390,7 +2396,11 @@ function validBrainCliView(next) {
       provider?.id === BRAIN_PROVIDER_IDS[index] &&
       typeof provider.label === "string" &&
       typeof provider.installed === "boolean" &&
+      (provider.can_connect === undefined || typeof provider.can_connect === "boolean") &&
       (provider.version === null || typeof provider.version === "string") &&
+      (provider.alternative == null ||
+        (provider.selected && canConnectBrainCli(provider) &&
+          (provider.alternative.version === null || typeof provider.alternative.version === "string"))) &&
       typeof provider.selected === "boolean" &&
       provider.selected === (next.selected === provider.id),
   );
@@ -2401,13 +2411,17 @@ function setBrainCliView(next) {
     throw new Error("CLI 狀態格式不符合這一版 AI-Sister");
   }
   brainCliView = next;
-  brainCliBusy = next.busy;
+  if (!next.busy) brainCliCancelling = false;
+}
+
+function brainCliBusy() {
+  return brainCliRunning || brainCliView?.busy === true;
 }
 
 function paintBrain() {
   const selected = brainCliView?.selected ?? null;
   const missing = brainCliView?.selected_missing === true;
-  const busy = brainCliBusy || brainCliView?.busy === true;
+  const busy = brainCliBusy();
   for (const providerId of BRAIN_PROVIDER_IDS) {
     const nodes = el.brainProviders[providerId];
     const provider = brainCliView?.providers?.find((item) => item.id === providerId);
@@ -2415,21 +2429,27 @@ function paintBrain() {
     const active = selected === providerId;
     nodes.card?.classList.toggle("active", active);
     if (nodes.status) {
-      nodes.status.textContent = active && missing
-        ? "原連線失效"
-        : !provider
-          ? "正在偵測…"
-        : !installed
-          ? "未安裝"
-          : active
-            ? provider.version
-              ? `已選用 · ${provider.version}`
-              : "已選用"
-            : provider.version ?? "已安裝";
+      if (!provider) {
+        nodes.status.textContent = "正在偵測…";
+      } else if (active) {
+        const current = missing
+          ? "原連線失效"
+          : provider.version ? `已選用 · ${provider.version}` : "已選用";
+        const other = provider.alternative;
+        nodes.status.textContent = !other
+          ? current
+          : other.version ? `${current} · 另找到 ${other.version}` : `${current} · 另有安裝位置`;
+      } else {
+        nodes.status.textContent = installed ? provider.version ?? "已安裝" : "未安裝";
+      }
     }
     if (nodes.action) {
-      nodes.action.textContent = active ? (missing ? "重新連接" : "重新登入") : "登入並選用";
-      nodes.action.disabled = unreadable || busy || !installed;
+      nodes.action.textContent = !active
+        ? "登入並選用"
+        : missing
+          ? "重新連接"
+          : provider?.alternative ? "登入並改用" : "重新登入";
+      nodes.action.disabled = unreadable || busy || !canConnectBrainCli(provider);
     }
   }
 
@@ -2439,7 +2459,7 @@ function paintBrain() {
   }
   if (el.brainCancel) {
     el.brainCancel.hidden = !busy;
-    el.brainCancel.disabled = false;
+    el.brainCancel.disabled = brainCliCancelling;
   }
   if (!el.brainSay) return;
   if (unreadable) {
@@ -2464,7 +2484,7 @@ function paintBrain() {
   const label = current?.label ?? selected;
   if (missing) {
     el.brainSay.classList.add("bad");
-    el.brainSay.textContent = current?.installed
+    el.brainSay.textContent = canConnectBrainCli(current)
       ? `找不到原本的 ${label} 連線。按「重新連接」登入並測試，成功後才會更改設定。`
       : `找不到原本的 ${label}。安裝後重開設定，或選用其他已安裝的 CLI。`;
     return;
@@ -2481,70 +2501,76 @@ function paintBrain() {
   el.brainSay.textContent = `${label} 已接好，會接手每個文字問題並查本機記憶。`;
 }
 
-async function refreshBrainCli() {
-  if (invoke === null) return null;
-  const next = await invoke("brain_cli_read");
-  setBrainCliView(next);
-  brainCliMessage = null;
-  brainCliMessageBad = false;
+async function refreshBrainCli(generation, keepMessage = false) {
+  if (invoke === null || generation !== brainCliGeneration) return;
+  try {
+    const next = await invoke("brain_cli_read");
+    // 登入或測試自己會帶回結果，途中重讀的忙碌狀態不能留到結束後。
+    if (generation !== brainCliGeneration || brainCliRunning) return;
+    setBrainCliView(next);
+  } catch (err) {
+    if (generation !== brainCliGeneration || brainCliRunning || keepMessage) return;
+    throw err;
+  }
+  if (!keepMessage) {
+    brainCliMessage = null;
+    brainCliMessageBad = false;
+  }
   paintBrain();
-  return next;
 }
 
-async function connectBrainCli(providerId, event) {
-  if (event?.isTrusted !== true || invoke === null || brainCliBusy || unreadable) return;
-  brainCliBusy = true;
+async function runBrainCli(event, providerId = null) {
+  if (event?.isTrusted !== true || invoke === null || brainCliBusy() || unreadable) return;
+  ++brainCliGeneration;
+  brainCliRunning = true;
   brainCliMessageBad = false;
-  brainCliMessage =
-    providerId === "gemini"
+  brainCliMessage = providerId === null
+    ? "正在測試目前的大腦…"
+    : providerId === "gemini"
       ? "Gemini 登入視窗已開啟。完成 Google 登入後輸入 /quit；接著會自動測試。"
       : "登入視窗已開啟；完成後會自動測試。";
   paintBrain();
   try {
-    const outcome = await invoke("brain_cli_connect", { provider: providerId });
+    const outcome = providerId === null
+      ? await invoke("brain_cli_test")
+      : await invoke("brain_cli_connect", { provider: providerId });
     setBrainCliView(outcome.brain);
-    brainCliMessage = `${outcome.label} 已登入、測通並設為大腦。`;
+    brainCliMessage = providerId === null
+      ? `${outcome.label} 測試通過。`
+      : `${outcome.label} 已登入、測通並設為大腦。`;
     brainCliMessageBad = false;
   } catch (err) {
     brainCliMessage = String(err?.message ?? err);
     brainCliMessageBad = true;
   } finally {
-    brainCliBusy = false;
+    // 先讓這次的取消回條失效，再顯示最後結果。
+    ++brainCliGeneration;
+    brainCliRunning = false;
+    brainCliCancelling = false;
     paintBrain();
   }
-}
-
-async function testBrainCli(event) {
-  if (event?.isTrusted !== true || invoke === null || brainCliBusy || unreadable) return;
-  brainCliBusy = true;
-  brainCliMessage = "正在測試目前的大腦…";
-  brainCliMessageBad = false;
-  paintBrain();
-  try {
-    const outcome = await invoke("brain_cli_test");
-    setBrainCliView(outcome.brain);
-    brainCliMessage = `${outcome.label} 測試通過。`;
-    brainCliMessageBad = false;
-  } catch (err) {
-    brainCliMessage = String(err?.message ?? err);
-    brainCliMessageBad = true;
-  } finally {
-    brainCliBusy = false;
-    paintBrain();
-  }
+  // 失敗回條沒有附最新狀態，補讀時保留失敗原因。
+  if (brainCliMessageBad) await refreshBrainCli(brainCliGeneration, true);
 }
 
 async function cancelBrainCli(event) {
-  if (event?.isTrusted !== true || invoke === null || !brainCliBusy) return;
-  el.brainCancel.disabled = true;
+  if (event?.isTrusted !== true || invoke === null || !brainCliBusy() || brainCliCancelling) return;
+  const generation = brainCliGeneration;
+  brainCliCancelling = true;
+  paintBrain();
   try {
     const accepted = await invoke("brain_cli_cancel");
+    if (generation !== brainCliGeneration || !brainCliBusy()) return;
+    brainCliCancelling = accepted && brainCliRunning;
     brainCliMessage = accepted ? "正在取消…" : "登入或測試已經結束。";
     brainCliMessageBad = false;
+    // 重開設定時已在進行的工作，這一頁收不到它的完成回條。
+    if (!brainCliRunning) await refreshBrainCli(generation);
   } catch (err) {
+    if (generation !== brainCliGeneration || !brainCliBusy()) return;
     brainCliMessage = String(err?.message ?? err);
     brainCliMessageBad = true;
-    el.brainCancel.disabled = false;
+    brainCliCancelling = false;
   }
   paintBrain();
 }
@@ -2697,6 +2723,7 @@ async function load() {
   }
   // 前兩份都不讀 config；Azure 那份即使 config 壞掉也會獨立回報 credential
   // 狀態。先各自送出去，後面仍 await，讓呼叫 load() 的人拿到穩定畫面。
+  const brainGeneration = brainCliGeneration;
   const personaAssetsRead = refreshPersonaAssets();
   const loginStartupRead = refreshLoginStartup();
   const platformAccessRead = refreshPlatformAccess();
@@ -2709,7 +2736,7 @@ async function load() {
     setUnreadable(false);
     say("");
     await refreshPersonaVoice();
-    await refreshBrainCli();
+    await refreshBrainCli(brainGeneration);
     await refreshBrainFacts();
     paintBrain();
     await relint();
@@ -3178,10 +3205,10 @@ el.platformAxOpen?.addEventListener("click", (event) =>
 globalThis.addEventListener("focus", () => void refreshPlatformAccess());
 for (const providerId of BRAIN_PROVIDER_IDS) {
   el.brainProviders[providerId].action?.addEventListener("click", (event) =>
-    void connectBrainCli(providerId, event),
+    void runBrainCli(event, providerId),
   );
 }
-el.brainTest?.addEventListener("click", (event) => void testBrainCli(event));
+el.brainTest?.addEventListener("click", (event) => void runBrainCli(event));
 el.brainCancel?.addEventListener("click", (event) => void cancelBrainCli(event));
 el.personaEnabled?.addEventListener("change", paintPersonaSettings);
 el.personaId?.addEventListener("change", paintPersonaSettings);
