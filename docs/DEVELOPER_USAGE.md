@@ -1,6 +1,6 @@
 # Run a local lookup and a usage scan
 
-Both examples use synthetic data and the [workspace APIs](API_REFERENCE.md).
+The examples use synthetic data and the two [workspace crates](API_REFERENCE.md) built from this repository.
 Run the shell commands from the repository root with the default Cargo target directory.
 Save the two Rust blocks as `lookup.rs` and `usage.rs` in a scratch directory.
 
@@ -90,16 +90,39 @@ The first scan prints `Codex observed 17`. The second also prints `Partial scan`
 
 ## Scan timing
 
-On Linux, release builds of the reader before buffering (`8d834642`) and after
-the scan fixes (`c2dff805`) processed the same four synthetic Codex JSONL files
-(7,602,320 bytes in total). Each timed batch scanned the directory eight times.
-One warm-up pair was discarded. Eleven more pairs alternated which build ran first.
-Every report matched, including unknown fields and scan counters.
+[`scan_timing`](../crates/sister-usage/examples/scan_timing.rs) times the session reader on a
+fixture it generates. It writes four synthetic Codex session files (6,995,208 bytes in total)
+to a new temporary directory, scans the directory once untimed and eight times timed, prints the
+median time per scan and the report, then removes the directory.
 
-| Median per scan before | Median per scan after | Time saved |
+```bash
+cargo run --release -p sister-usage --example scan_timing
+```
+
+The table compares two release builds of that example: the reader in `v0.1.0-alpha.171` and the
+reader at `254eb999`. They ran on one x86-64 Linux machine that was also running other jobs. One
+warm-up pair of runs was discarded. Eleven more pairs alternated which build ran first. Each time
+is the median of the eleven per-run medians. Every run printed the same report.
+
+| Median per scan in `v0.1.0-alpha.171` | Median per scan at `254eb999` | Time saved |
 | ---: | ---: | ---: |
-| 13.726 ms | 6.332 ms | 53.9% |
+| 22.286 ms | 16.037 ms | 28.0% |
 
-This measures parsing and discovery on a warm local filesystem. It excludes model latency,
-screen capture and OCR. The [reader tests](../crates/sister-usage/src/sessions.rs) also cover
-a cut JSON prefix, long lines, directory limits and quota timestamps.
+The comparison was run three times in a row. The table shows the first run; the other two saved
+29.2% and 28.5%.
+
+The earlier figure comes from the same example file, built in a worktree of that tag:
+
+```bash
+git worktree add ../sister-before v0.1.0-alpha.171
+mkdir ../sister-before/crates/sister-usage/examples
+cp crates/sister-usage/examples/scan_timing.rs ../sister-before/crates/sister-usage/examples/
+cargo run --release --manifest-path ../sister-before/Cargo.toml -p sister-usage --example scan_timing
+git worktree remove --force ../sister-before
+```
+
+Each scan finds the four files and parses every line as JSON. The example scans the files straight
+after writing them and does not clear the operating system's file cache. The fixture has no
+damaged line, overlong line or skipped file, and the example stops if a scan is partial. The
+[reader tests](../crates/sister-usage/src/sessions.rs) cover a cut JSON prefix, long lines,
+directory limits and quota timestamps.
