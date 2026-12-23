@@ -465,7 +465,7 @@ pub struct ManagedProcessTree {
     /// 這次 invocation 自己開的匿名管線。另開 session 的 descendant 不在 process
     /// group 裡，只剩「它還握著這幾條管線」認得出來。
     #[cfg(target_os = "linux")]
-    pipes: Vec<std::path::PathBuf>,
+    pipes: detached_pipe_holders::Invocation,
 }
 
 #[cfg(unix)]
@@ -511,6 +511,13 @@ impl ManagedProcessTree {
 ///
 /// 讀不到的 `/proc/<pid>/fd`（別的使用者、換過 uid 的行程）當成沒握著；那種行程
 /// 收不掉，回覆 reader 的等待上界仍然會讓這一趟結束，並回報管線沒有關閉。
+///
+/// 握著管線還不夠：比 direct child 更早啟動的行程不可能是它生出來的，
+/// 即使後來從 `/proc/<pid>/fd` 或別人遞過來的 fd 開到同一條管線，也不收。
+///
+/// 認得的只有本行程開給 direct child 的這三條。bridge 把提示轉交給 provider 用的
+/// stdin 是它自己另開的一條：離開 process group、把 stdout 與 stderr 都換掉、只留
+/// 那條 stdin 的 descendant，這裡認不出來，不收；還沒被讀走的提示它仍讀得到。
 #[cfg(target_os = "linux")]
 mod detached_pipe_holders {
     use std::os::fd::AsRawFd;
@@ -518,8 +525,18 @@ mod detached_pipe_holders {
     use std::process::Child;
     use std::time::{Duration, Instant};
 
-    pub(super) fn identities(child: &Child) -> Vec<PathBuf> {
-        [
+    /// 這次 invocation 的管線，以及 direct child 的啟動時刻。
+    pub(super) struct Invocation {
+        pipes: Vec<PathBuf>,
+        child_started: Option<StartTime>,
+    }
+
+    /// `/proc/<pid>/stat` 的 starttime：開機以來的 clock tick。
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) struct StartTime(u64);
+
+    pub(super) fn identities(child: &Child) -> Invocation {
+        let pipes = [
             child.stdin.as_ref().map(AsRawFd::as_raw_fd),
             child.stdout.as_ref().map(AsRawFd::as_raw_fd),
             child.stderr.as_ref().map(AsRawFd::as_raw_fd),
@@ -528,7 +545,11 @@ mod detached_pipe_holders {
         .flatten()
         .filter_map(|fd| std::fs::read_link(format!("/proc/self/fd/{fd}")).ok())
         .filter(|target| is_anonymous_pipe(target))
-        .collect()
+        .collect();
+        Invocation {
+            pipes,
+            child_started: i32::try_from(child.id()).ok().and_then(started_at),
+        }
     }
 
     fn is_anonymous_pipe(target: &Path) -> bool {
@@ -537,18 +558,18 @@ mod detached_pipe_holders {
 
     /// 被 SIGKILL 的行程要一點時間才真的放掉 fd，所以掃到沒有人握著為止；
     /// 上界到了就交回去，不讓收不掉的行程把取消或全停卡住。
-    pub(super) fn kill(pipes: &[PathBuf]) {
-        if pipes.is_empty() {
+    pub(super) fn kill(invocation: &Invocation) {
+        if invocation.pipes.is_empty() {
             return;
         }
         let deadline = Instant::now() + Duration::from_millis(150);
         loop {
-            let holders = holders(pipes);
+            let holders = holders(invocation);
             if holders.is_empty() {
                 return;
             }
             for pid in holders {
-                kill_holder(pid, pipes);
+                kill_holder(pid, invocation);
             }
             if Instant::now() >= deadline {
                 return;
@@ -557,7 +578,7 @@ mod detached_pipe_holders {
         }
     }
 
-    fn holders(pipes: &[PathBuf]) -> Vec<i32> {
+    fn holders(invocation: &Invocation) -> Vec<i32> {
         let Ok(me) = i32::try_from(std::process::id()) else {
             return Vec::new();
         };
@@ -567,12 +588,28 @@ mod detached_pipe_holders {
         entries
             .flatten()
             .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
-            .filter(|&pid| pid != me && holds_any(pid, pipes))
-            // 我們自己的 direct child 不在這裡收。這次的 direct child 已經由 handle
-            // 收掉；其他 direct child 可能是別的執行緒正在 spawn、還沒 exec 的那一瞬間，
-            // 它身上暫時帶著整份 fd table 的副本，不是這次 invocation 的行程。
-            .filter(|&pid| parent_of(pid) != Some(me))
+            .filter(|&pid| pid != me && is_of(pid, invocation, me))
             .collect()
+    }
+
+    /// 握著這次的管線，而且有可能是 direct child 生出來的。
+    fn is_of(pid: i32, invocation: &Invocation, me: i32) -> bool {
+        if !holds_any(pid, &invocation.pipes) {
+            return false;
+        }
+        let Some((parent, started)) = stat_of(pid) else {
+            return false;
+        };
+        // 我們自己的 direct child 不在這裡收。這次的 direct child 已經由 handle
+        // 收掉；其他 direct child 可能是別的執行緒正在 spawn、還沒 exec 的那一瞬間，
+        // 它身上暫時帶著整份 fd table 的副本，不是這次 invocation 的行程。
+        parent != me && could_descend(Some(started), invocation.child_started)
+    }
+
+    /// 比 direct child 更早啟動的行程不是它生出來的。任何一邊的啟動時刻讀不到
+    /// 就不收：認不出來的行程留著，回覆 reader 的等待上界仍會讓這一趟結束。
+    pub(super) fn could_descend(candidate: Option<StartTime>, child: Option<StartTime>) -> bool {
+        matches!((candidate, child), (Some(candidate), Some(child)) if candidate >= child)
     }
 
     fn holds_any(pid: i32, pipes: &[PathBuf]) -> bool {
@@ -583,22 +620,34 @@ mod detached_pipe_holders {
             .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| pipes.contains(&target)))
     }
 
-    /// `/proc/<pid>/stat` 是 `pid (comm) state ppid …`；comm 可以含空白與括號，
-    /// 所以從最後一個 `)` 之後切。
-    fn parent_of(pid: i32) -> Option<i32> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let after_comm = &stat[stat.rfind(')')? + 1..];
-        after_comm.split_ascii_whitespace().nth(1)?.parse().ok()
+    pub(super) fn started_at(pid: i32) -> Option<StartTime> {
+        stat_of(pid).map(|(_, started)| started)
     }
 
-    fn kill_holder(pid: i32, pipes: &[PathBuf]) {
+    fn stat_of(pid: i32) -> Option<(i32, StartTime)> {
+        parse_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    }
+
+    /// `/proc/<pid>/stat` 是 `pid (comm) state ppid …`；comm 可以含空白與括號，
+    /// 所以從最後一個 `)` 之後切。回傳 ppid 與 starttime（整行的第 4 與第 22 欄）。
+    pub(super) fn parse_stat(stat: &str) -> Option<(i32, StartTime)> {
+        let mut after_comm = stat[stat.rfind(')')? + 1..].split_ascii_whitespace();
+        let parent = after_comm.nth(1)?.parse().ok()?;
+        let started = after_comm.nth(17)?.parse().ok()?;
+        Some((parent, StartTime(started)))
+    }
+
+    fn kill_holder(pid: i32, invocation: &Invocation) {
+        let Ok(me) = i32::try_from(std::process::id()) else {
+            return;
+        };
         // pidfd 釘住的是那一支行程本人。掃描之後 pid 若被回收給別的行程，下面的
         // 重驗會落空，訊號不會送到不相干的行程身上。
         // SAFETY: plain syscall with integer arguments; the result is checked.
         let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
         if pidfd < 0 {
             if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS)
-                && holds_any(pid, pipes)
+                && is_of(pid, invocation, me)
             {
                 // 沒有 pidfd 的舊核心：重驗之後直接送。
                 // SAFETY: signalling a pid has no memory-safety preconditions.
@@ -609,7 +658,7 @@ mod detached_pipe_holders {
             return;
         }
         let pidfd = pidfd as libc::c_int;
-        if holds_any(pid, pipes) {
+        if is_of(pid, invocation, me) {
             // SAFETY: `pidfd` is a live descriptor we own; a null siginfo is allowed.
             unsafe {
                 libc::syscall(
@@ -2960,6 +3009,16 @@ while not (root/'release').exists():
         keep: &str,
         cancel: bool,
     ) -> (SpawnOutcome, crate::provider_cli::PrivateWorkspace, i32) {
+        run_with_detached_descendant_then(keep, cancel, |_| {})
+    }
+
+    /// 同上；descendant 就緒之後、取消之前先跑 `once_ready`。
+    #[cfg(unix)]
+    fn run_with_detached_descendant_then(
+        keep: &str,
+        cancel: bool,
+        once_ready: impl FnOnce(&Path) + Send + 'static,
+    ) -> (SpawnOutcome, crate::provider_cli::PrivateWorkspace, i32) {
         let root = crate::provider_cli::PrivateWorkspace::create().unwrap();
         let dir = root.path().to_path_buf();
         let mut consent = Consent::default();
@@ -2967,10 +3026,14 @@ while not (root/'release').exists():
         let cancellation = Cancellation::default();
         let signal = cancellation.clone();
         let ready = dir.join("ready");
+        let watched = dir.clone();
         let observer = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !ready.exists() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
+            }
+            if ready.exists() {
+                once_ready(&watched);
             }
             if cancel {
                 signal.cancel();
@@ -3097,6 +3160,133 @@ while not (root/'release').exists():
         assert!(goes_away_within(pid, Duration::from_secs(5)));
         assert!(root.path().join("done").exists());
         assert!(!root.path().join("expired").exists());
+    }
+
+    /// 先生一個孫行程再讓中間那層結束，孫行程就不是測試行程的 direct child。
+    /// 它先報自己的 pid；收到一個 pid 就去開那支行程的 stdout，回 `opened`；
+    /// 再收到一行就回 `alive`。被收掉的行程回不了話。
+    #[cfg(target_os = "linux")]
+    const EARLIER_PROCESS: &str = r#"
+import os, sys
+if os.fork():
+    os._exit(0)
+print(os.getpid(), flush=True)
+target = sys.stdin.readline().strip()
+held = os.open(f'/proc/{target}/fd/1', os.O_WRONLY)
+print('opened', flush=True)
+sys.stdin.readline()
+print('alive', flush=True)
+"#;
+
+    #[cfg(target_os = "linux")]
+    fn line_from(reader: &mut impl std::io::BufRead) -> String {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        line.trim_end().to_owned()
+    }
+
+    /// 比這次 invocation 更早就在跑的行程，後來才開到它的回覆管線：
+    /// 它不是這次生出來的，收尾不能收到它身上。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_older_than_the_invocation_is_left_alone_even_with_its_pipe_open() {
+        use std::io::BufReader;
+
+        let mut launcher = Command::new("python3")
+            .args(["-c", EARLIER_PROCESS])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut to_earlier = launcher.stdin.take().unwrap();
+        let mut from_earlier = BufReader::new(launcher.stdout.take().unwrap());
+        launcher.wait().unwrap();
+        let earlier: i32 = line_from(&mut from_earlier).parse().unwrap();
+        let earlier_started = detached_pipe_holders::started_at(earlier).unwrap();
+        // 啟動時刻以 clock tick 計。等到新行程的時刻真的比它晚，才開始這次 invocation。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut probe = Command::new("true").spawn().unwrap();
+            let probe_started = detached_pipe_holders::started_at(probe.id() as i32);
+            probe.wait().unwrap();
+            if probe_started.is_some_and(|started| started > earlier_started) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "clock tick 一直沒有前進");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let (tell, told) = std::sync::mpsc::channel();
+        let (result, _root, descendant) =
+            run_with_detached_descendant_then("stdin,stdout,stderr", true, move |dir| {
+                let descendant = std::fs::read_to_string(dir.join("pid")).unwrap();
+                writeln!(to_earlier, "{descendant}").unwrap();
+                let opened = line_from(&mut from_earlier);
+                let pipe = std::fs::read_link(format!("/proc/{descendant}/fd/1")).unwrap();
+                let shares = std::fs::read_dir(format!("/proc/{earlier}/fd"))
+                    .unwrap()
+                    .flatten()
+                    .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == pipe));
+                tell.send((opened, shares, to_earlier, from_earlier))
+                    .unwrap();
+            });
+        let (opened, shares, mut to_earlier, mut from_earlier) = told.recv().unwrap();
+        assert_eq!(opened, "opened");
+        assert!(shares, "前提不成立：較早的行程沒有開到這次的管線");
+        assert!(
+            result
+                .spawn_error
+                .as_deref()
+                .is_some_and(|error| error.contains("取消")),
+            "{result:?}"
+        );
+        assert!(
+            goes_away_within(descendant, Duration::from_secs(2)),
+            "這次 invocation 留下的 detached descendant 還活著"
+        );
+        let _ = writeln!(to_earlier, "still there?");
+        assert_eq!(
+            line_from(&mut from_earlier),
+            "alive",
+            "比這次 invocation 更早的行程被收掉了"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stat_line_gives_parent_and_start_time_whatever_the_command_name_contains() {
+        use detached_pipe_holders::{could_descend, parse_stat, started_at};
+
+        let line = |name: &str, parent: i32, started: u64| {
+            format!(
+                "4242 ({name}) S {parent} 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 {started} 21 22"
+            )
+        };
+        let (parent, early) = parse_stat(&line("a) R 1 (b c", 77, 5_000)).unwrap();
+        assert_eq!(parent, 77);
+        let (_, same) = parse_stat(&line("x", 1, 5_000)).unwrap();
+        let (_, late) = parse_stat(&line("x", 1, 5_001)).unwrap();
+        assert_eq!(early, same);
+        assert!(early < late);
+        assert_eq!(parse_stat("4242 (cut short) S 1 2 3"), None);
+        assert_eq!(parse_stat("no closing parenthesis"), None);
+
+        // 同一個 tick 生出來的行程仍可能是它的；更早的不可能。
+        assert!(could_descend(Some(same), Some(early)));
+        assert!(could_descend(Some(late), Some(early)));
+        assert!(!could_descend(Some(early), Some(late)));
+        assert!(!could_descend(None, Some(early)));
+        assert!(!could_descend(Some(late), None));
+
+        // 真的 `/proc`：自己的 parent 對得上，子行程不會比自己早。
+        let me = std::process::id() as i32;
+        let stat = std::fs::read_to_string(format!("/proc/{me}/stat")).unwrap();
+        let (parent, _) = parse_stat(&stat).unwrap();
+        assert_eq!(parent as u32, std::os::unix::process::parent_id());
+        let mut child = Command::new("true").spawn().unwrap();
+        let child_started = started_at(child.id() as i32);
+        child.wait().unwrap();
+        assert!(could_descend(child_started, started_at(me)));
     }
 
     #[test]

@@ -99,6 +99,8 @@ fn run_prompt(provider: BrainProvider, executable: &Path, prompt: &str) -> Resul
     if provider == BrainProvider::Grok {
         command.stdin(Stdio::null());
     } else {
+        // 這條是 bridge 自己開的，不在上游（`sister-core` 的 `brain.rs`）事後清掃
+        // 認得的三條管線裡；那邊的模組說明寫了這留下的缺口。
         command.stdin(Stdio::piped());
     }
 
