@@ -4610,6 +4610,80 @@ console.log("㊲ Usage 即時只在這次問過網路；磁碟回想要帶查到
   }
 }
 
+console.log("㊲ᵇ Usage 只有他剛才那一下的回答才說「這次」；開頁、事件、補讀只說上次查到的時間");
+{
+  const lastSuccess = 1_757_644_836_000;
+  const stamp = "2025-09-12 02:40 UTC";
+  const live = {
+    enabled: true,
+    reaction_enabled: false,
+    stopped: false,
+    config_readable: true,
+    config_error: null,
+    fetch_error: null,
+    board_live: true,
+    products: [],
+    local_products: [],
+    last_success_unix_ms: lastSuccess,
+  };
+
+  // 事件觸發的重讀：原生端讀回存著的看板，一律是 cache。
+  const p = await open({
+    onUsageRefresh: () => ({ ...live, served_from: "cache" }),
+  });
+  p.setUsage({ ...live, served_from: "cache" });
+  await p.emit("usage-status-changed");
+  const readText = p.node("[data-usage-state]").textContent;
+  check(
+    "重讀回來的 cache 帶查到時間，不說「這次」",
+    readText.includes(stamp) && !readText.includes("這次") && !readText.includes("即時"),
+    readText,
+  );
+
+  // 他按下重新查詢，冷卻中原生端拿存著的那一份回答：這一下確實沒有送出 GET。
+  const queried = await p.act("[data-usage-refresh]");
+  const answerText = p.node("[data-usage-state]").textContent;
+  check(
+    "重新查詢的回答是 cache：說這次沒有送出 GET，也帶查到時間",
+    queried === true && answerText.includes("這次沒有送出 GET") && answerText.includes(stamp),
+    { queried, answerText },
+  );
+  check("兩句不是同一句", readText !== answerText, { readText, answerText });
+}
+
+{
+  // 開啟看板的那一筆存檔送了 GET；途中略過的事件在存檔回來後補讀，讀回來的是
+  // 存著的那一份（cache）。補讀畫上去之後不能說「這次沒有送出 GET」。
+  const lastSuccess = 1_757_644_836_000;
+  const h = await openHeldUsage();
+  const { p, held, readCount, text } = h;
+  h.publicBox.checked = true;
+  await p.act("[data-usage-public-enabled]", { event: "change" });
+  await p.emit("usage-status-changed");
+  const before = readCount();
+  held[0]?.ok();
+  // 原生端存回去的狀態檔：補讀讀回來的是 cache，查到時間就是這一筆存檔的 GET。
+  p.setUsage({
+    ...USAGE_OFF,
+    enabled: true,
+    served_from: "cache",
+    board_live: true,
+    products: [],
+    last_success_unix_ms: lastSuccess,
+  });
+  await tick();
+  check(
+    "前提：存檔回來之後補讀剛好一次",
+    readCount() === before + 1,
+    { reads: readCount() - before },
+  );
+  check(
+    "補讀畫的是存著的那一份：帶查到時間，不說這次沒有送出 GET",
+    text().includes("2025-09-12 02:40 UTC") && !text().includes("這次"),
+    text(),
+  );
+}
+
 console.log("㉝ Usage 設定讀不出來和看板狀態檔讀不出來不是同一句");
 {
   const p = await open();

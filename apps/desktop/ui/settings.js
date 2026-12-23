@@ -1982,7 +1982,9 @@ function hasPreviousBoard(raw) {
   );
 }
 
-function paintUsage(raw, actionError = "") {
+// `answersQuery`：這份畫面是他剛才那一下（存檔或重新查詢）的回答，「這次」才有對象。
+// 開頁、事件和補讀只是讀回存著的看板，那一份可能剛被存檔或背景查詢查過。
+function paintUsage(raw, actionError = "", { answersQuery = false } = {}) {
   if (!el.usageState) return;
   usageStatus = raw;
   if (el.usageEndpoint) {
@@ -2044,9 +2046,13 @@ function paintUsage(raw, actionError = "") {
     }
   } else if (raw.board_live && raw.served_from === "cache") {
     const stamp = formatUtcStamp(raw.last_success_unix_ms);
-    message = stamp
-      ? `公開看板的查到時間是 ${stamp}，這次沒有送出 GET。這是全球產品公告，不是你的帳號重置證明。`
-      : "公開看板查到過，但沒有記下時間。這是全球產品公告，不是你的帳號重置證明。";
+    if (!stamp) {
+      message = "公開看板查到過，但沒有記下時間。這是全球產品公告，不是你的帳號重置證明。";
+    } else if (answersQuery) {
+      message = `公開看板的查到時間是 ${stamp}，這次沒有送出 GET。這是全球產品公告，不是你的帳號重置證明。`;
+    } else {
+      message = `公開看板上次查到是 ${stamp}。這是全球產品公告，不是你的帳號重置證明。`;
+    }
     if (
       Array.isArray(raw.products) &&
       raw.products.length > 0 &&
@@ -2202,7 +2208,7 @@ async function setUsageConfig(event) {
       usageAnswered = revision;
       usageSaveFailure = "";
       try {
-        paintUsage(raw);
+        paintUsage(raw, "", { answersQuery: true });
       } catch {
         // 設定已經存好。重畫失敗不改口成沒有存好。
         // 畫面會停在重畫寫到一半的樣子——這裡修不了那件事（painter 是同步的，
@@ -2238,7 +2244,7 @@ async function refreshUsageBoard(event) {
     const raw = await invoke("usage_public_status_refresh");
     if (!usageReadMayPaint(mark)) return;
     usageSaveFailure = "";
-    paintUsage(raw);
+    paintUsage(raw, "", { answersQuery: true });
   } catch (err) {
     if (!usageReadMayPaint(mark)) return;
     usageSaveFailure = "";
