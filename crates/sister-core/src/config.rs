@@ -1287,7 +1287,18 @@ impl Config {
         if !path.exists() {
             return Ok(Config::default());
         }
-        Self::parse(&std::fs::read_to_string(path)?)
+        let read = || std::fs::read_to_string(path);
+        // 掃毒、索引或編輯器可能不共用讀取、短暫開著設定檔。存檔的第一步就是這次讀取，
+        // 和後面打開原檔那一步一樣，只對「別人開著」再等一下。
+        #[cfg(windows)]
+        let text = crate::retry::briefly(
+            crate::retry::Budget::REPLACE,
+            crate::retry::sharing_violation,
+            read,
+        )?;
+        #[cfg(not(windows))]
+        let text = read()?;
+        Self::parse(&text)
     }
 
     /// 解開並檢查一份設定檔的內容。`load` 和 `reload` 共用這一段；檔案不在時
@@ -1522,16 +1533,75 @@ impl Unsaved {
     }
 }
 
+/// 存檔用的暫存檔：和設定檔同一個目錄，`.config-` 接 32 個小寫十六進位字，`.tmp` 結尾。
+fn temp_path(destination: &Path, nonce: u128) -> PathBuf {
+    destination.with_file_name(format!(".config-{nonce:032x}.tmp"))
+}
+
+/// 這個名字是不是 [`temp_path`] 取的。
+fn is_temp_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(".config-"))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|hex| {
+            hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// 一次存檔連重試在內不到一秒；放了這麼久的暫存檔不會是哪一次還在進行的存檔。
+const ABANDONED_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 清掉之前的存檔沒清掉的暫存檔。只認 [`temp_path`] 取的名字；刪不掉就留著，
+/// 不擋這次存檔。
+fn sweep_abandoned_temps(destination: &Path) {
+    let dir = match destination.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !is_temp_name(&entry.file_name()) {
+            continue;
+        }
+        let abandoned = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= ABANDONED_TEMP_AGE);
+        if abandoned {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// 存檔沒有完成時刪掉這次的暫存檔。回報的是寫入為什麼沒完成，刪不掉不蓋過那個原因。
+/// Windows 上剛寫完的檔案可能還被掃毒或索引握著，和換檔一樣等它一下；還是刪不掉的，
+/// 之後的存檔會清（[`sweep_abandoned_temps`]）。
+fn discard_temp(temp: &Path) {
+    let remove = || std::fs::remove_file(temp);
+    #[cfg(windows)]
+    let _ = crate::retry::briefly(
+        crate::retry::Budget::REPLACE,
+        crate::retry::held_by_another_process,
+        remove,
+    );
+    #[cfg(not(windows))]
+    let _ = remove();
+}
+
 fn write_config(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<(), Unsaved> {
     let (destination, original) = config_destination(path).map_err(Unsaved::Untouched)?;
+    sweep_abandoned_temps(&destination);
     let mut nonce = [0; 16];
     getrandom::getrandom(&mut nonce)
         .map_err(|error| Unsaved::Untouched(io::Error::other(error.to_string())))?;
-    let temp =
-        destination.with_file_name(format!(".config-{:032x}.tmp", u128::from_ne_bytes(nonce)));
+    let temp = temp_path(&destination, u128::from_ne_bytes(nonce));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1557,12 +1627,12 @@ fn write_config(
             // 換檔帶不走的東西留在原檔上，所以改寫原檔。
             Ok(false) => {
                 drop(file);
-                let _ = std::fs::remove_file(&temp);
+                discard_temp(&temp);
                 return rewrite_in_place(original, write);
             }
             Err(error) => {
                 drop(file);
-                let _ = std::fs::remove_file(&temp);
+                discard_temp(&temp);
                 return Err(Unsaved::Untouched(error));
             }
         },
@@ -1592,8 +1662,7 @@ fn write_config(
         replace()
     })();
     if result.is_err() {
-        // 回報的是寫入為什麼沒完成；暫存檔刪不掉不蓋過那個原因。
-        let _ = std::fs::remove_file(&temp);
+        discard_temp(&temp);
     }
     result.map_err(Unsaved::Untouched)
 }
@@ -2406,6 +2475,156 @@ mod tests {
         assert_eq!(locked_while_saving, Some(false));
         assert!(dir.join("config.toml.write-lock").is_file());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 別的程式不共用讀取、短暫開著設定檔（掃毒、索引、編輯器）：存檔等它放手再讀，
+    /// 不會在第一次讀檔就失敗。
+    #[cfg(windows)]
+    #[test]
+    fn a_save_waits_for_a_brief_holder_that_shares_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = config_test_dir("held-briefly");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, b"[brain]\ncommand = 'old'\n").unwrap();
+        let holder = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        // 這個 handle 真的擋得住一般的讀取；擋不住的話，下面通過什麼也證明不了。
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+
+        let writer = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let saved = Config::update(&path, |config| {
+                    config.set_brain_cli_from_page("new".into(), vec![]);
+                    Ok(())
+                })
+                .map(|_| ());
+                (saved, started.elapsed())
+            })
+        };
+        // 存檔拿到寫鎖之後的下一步就是讀檔。讓它撞上幾次，才放手。
+        let lock = dir.join("config.toml.write-lock");
+        while !lock.exists() && !writer.is_finished() {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        drop(holder);
+        let (saved, waited) = writer.join().unwrap();
+        match saved {
+            Ok(()) => assert_eq!(Config::load(&path).unwrap().brain.command, "new"),
+            // 機器忙到這邊來不及在重試用完前放手：那它至少把整段等待用完了，
+            // 不是第一次讀不到就放棄。
+            Err(error) => assert!(waited >= Duration::from_millis(200), "{waited:?} {error:#}"),
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 換檔沒完成時，剛寫完的暫存檔被別人短暫握著：等它放手再刪，不留在設定檔旁邊。
+    #[cfg(windows)]
+    #[test]
+    fn a_temp_file_held_for_a_moment_is_still_discarded() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = config_test_dir("temp-held-briefly");
+        let temp = temp_path(&dir.join("config.toml"), 1);
+        std::fs::write(&temp, b"[brain]\ncommand = 'new'\n").unwrap();
+        let holder = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&temp)
+            .unwrap();
+        // 這個 handle 真的擋得住刪檔；擋不住的話，下面通過什麼也證明不了。
+        assert!(std::fs::remove_file(&temp).is_err());
+
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(holder);
+        });
+        let started = Instant::now();
+        discard_temp(&temp);
+        let waited = started.elapsed();
+        release.join().unwrap();
+        if temp.exists() {
+            // 機器忙到來不及在重試用完前放手：至少整段等待用完了。
+            assert!(waited >= Duration::from_millis(200), "{waited:?}");
+            std::fs::remove_file(&temp).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 之前的存檔沒清掉的暫存檔，下一次存檔清掉；可能屬於正在進行的存檔的、
+    /// 名字不是暫存檔取法的，都不碰。
+    #[test]
+    fn a_save_clears_temp_files_that_earlier_saves_left_behind() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = config_test_dir("abandoned-temps");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, b"[brain]\ncommand = 'old'\n").unwrap();
+        let hour = Duration::from_secs(3600);
+        let leave = |name: &Path, age: Duration| {
+            let file = File::create(name).unwrap();
+            file.set_modified(SystemTime::now() - age).unwrap();
+        };
+        let abandoned = temp_path(&path, 7);
+        leave(&abandoned, hour);
+        let in_progress = temp_path(&path, 8);
+        leave(&in_progress, Duration::ZERO);
+        let unrelated: Vec<PathBuf> = [
+            ".config-7.tmp".to_owned(),
+            format!(".config-{:032X}.tmp", 0xabcu128),
+            format!("config-{:032x}.tmp", 9u128),
+            format!(".config-{:032x}.tmp.keep", 9u128),
+            "notes.tmp".to_owned(),
+        ]
+        .iter()
+        .map(|name| dir.join(name))
+        .collect();
+        for name in &unrelated {
+            leave(name, hour);
+        }
+        let old_directory = temp_path(&path, 10);
+        std::fs::create_dir(&old_directory).unwrap();
+
+        Config::update(&path, |config| {
+            config.set_brain_cli_from_page("new".into(), vec![]);
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(!abandoned.exists());
+        assert!(in_progress.exists());
+        for name in &unrelated {
+            assert!(name.exists(), "{}", name.display());
+        }
+        assert!(old_directory.is_dir());
+        assert_eq!(Config::load(&path).unwrap().brain.command, "new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 暫存檔取名和清理認名字是同一個規則；兩邊各改各的，清理就會悄悄停掉。
+    #[test]
+    fn every_temp_name_the_writer_picks_is_one_the_sweep_recognises() {
+        let path = Path::new("dir").join("config.toml");
+        for nonce in [0, 1, 0xabc, u128::MAX / 3, u128::MAX] {
+            let temp = temp_path(&path, nonce);
+            assert_eq!(temp.parent(), path.parent());
+            assert!(
+                is_temp_name(temp.file_name().unwrap()),
+                "{}",
+                temp.display()
+            );
+        }
     }
 
     #[cfg(unix)]

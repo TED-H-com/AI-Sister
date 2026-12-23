@@ -14,7 +14,7 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
-    /// 存設定檔時打開原檔、換上新檔這兩步，各自最多多等 0.2 秒。
+    /// 讀設定檔，以及存設定檔時打開原檔、換上新檔：每一步各自最多多等 0.2 秒。
     pub(crate) const REPLACE: Self = Self::new(11, Duration::from_millis(20));
     /// 行程剛被終止之後刪它的工作目錄：最多多等 1 秒。
     pub(crate) const REMOVE_WORKSPACE: Self = Self::new(41, Duration::from_millis(25));
