@@ -60,12 +60,17 @@ pub fn next_generation(current: u64) -> u64 {
 }
 
 /// 讓進行中的查詢作廢，並等它的連線結束才回來。設定頁存檔走這一支。
+///
+/// 先作廢再等。反過來的話，連線結束的那一刻世代還沒前進，那一趟的結果會被當成
+/// 有效的存下來。
 pub fn stop_intent(runtime: &Runtime) {
-    let _transition = runtime
-        .transition
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    crate::advance_generation(&runtime.generation, next_generation);
+    discard_in_flight(runtime);
+    drop(
+        runtime
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
 }
 
 /// 只讓進行中的查詢作廢，不等它的連線。系統匣全停走這一支：連線由全停自己的
@@ -140,6 +145,17 @@ pub fn read_view(runtime: &Runtime, data_dir: Option<&Path>, stopped: bool) -> U
     )
 }
 
+/// 被作廢的查詢交回的畫面。全停狀態現在重問一次：作廢它的可能正是全停，拿開始時
+/// 抄下的那一份會把已經停下來的看板畫回運作中。
+fn view_after_invalidation(
+    runtime: &Runtime,
+    data_dir: Option<&Path>,
+    stopped: bool,
+) -> UsageStatusView {
+    let stopped = stopped || data_dir.is_some_and(sister_hands::master_stop::is_stopped);
+    read_view(runtime, data_dir, stopped)
+}
+
 pub fn refresh_blocking(
     runtime: &Runtime,
     data_dir: Option<&Path>,
@@ -148,7 +164,7 @@ pub fn refresh_blocking(
     expected_generation: u64,
 ) -> Result<(UsageStatusView, Option<UsageResetReactionView>), String> {
     if runtime.generation.load(Ordering::Acquire) != expected_generation {
-        return Ok((read_view(runtime, data_dir, stopped), None));
+        return Ok((view_after_invalidation(runtime, data_dir, stopped), None));
     }
     let path = match sister_core::config::Config::default_path() {
         Some(path) => path,
@@ -190,6 +206,18 @@ pub fn refresh_blocking(
             None,
         ));
     };
+    let Some(_admit) = sister_hands::master_stop::admit(dir) else {
+        return Ok((read_view(runtime, data_dir, true), None));
+    };
+    let _admission = runtime
+        .admission
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if runtime.generation.load(Ordering::Acquire) != expected_generation {
+        return Ok((view_after_invalidation(runtime, data_dir, stopped), None));
+    }
+    // 排到自己才讀狀態檔。前一趟查詢存回去的結果要算進來：拿它存檔之前的那一份
+    // 往下做，會把它的結果蓋掉，同一次重置也會再說一次。
     let mut store = match DedupStore::load(dir) {
         Ok(store) => store,
         Err(_) => {
@@ -205,16 +233,6 @@ pub fn refresh_blocking(
             ));
         }
     };
-    let Some(_admit) = sister_hands::master_stop::admit(dir) else {
-        return Ok((read_view(runtime, data_dir, true), None));
-    };
-    let _admission = runtime
-        .admission
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if runtime.generation.load(Ordering::Acquire) != expected_generation {
-        return Ok((read_view(runtime, data_dir, stopped), None));
-    }
     if runtime
         .in_flight
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -247,7 +265,7 @@ pub fn refresh_blocking(
             runtime
                 .active_generation
                 .store(NO_ACTIVE_GENERATION, Ordering::Release);
-            return Ok((read_view(runtime, data_dir, stopped), None));
+            return Ok((view_after_invalidation(runtime, data_dir, stopped), None));
         }
         if sister_hands::master_stop::is_stopped(dir)
             || runtime.generation.load(Ordering::Acquire) != expected_generation
@@ -256,7 +274,7 @@ pub fn refresh_blocking(
             runtime
                 .active_generation
                 .store(NO_ACTIVE_GENERATION, Ordering::Release);
-            return Ok((read_view(runtime, data_dir, true), None));
+            return Ok((view_after_invalidation(runtime, data_dir, stopped), None));
         }
         let client = sister_usage::PublicStatusClient::new();
         let outcome = sister_usage::refresh_board(&client, &mut store, &adapter, request, || {
@@ -270,7 +288,7 @@ pub fn refresh_blocking(
         outcome
     };
     if runtime.generation.load(Ordering::Acquire) != expected_generation {
-        return Ok((read_view(runtime, data_dir, stopped), None));
+        return Ok((view_after_invalidation(runtime, data_dir, stopped), None));
     }
     if store.save(dir).is_err() {
         return Ok((
@@ -379,35 +397,62 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
-    /// 握著 `transition` 代表一次查詢的連線還沒結束。
-    fn returns_while_a_transport_is_running(call: fn(&Runtime), patience: Duration) -> (bool, u64) {
+    /// 連線還在跑的那段時間裡看到了什麼。
+    struct Seen {
+        /// 世代有沒有在連線結束之前就前進。
+        invalidated: bool,
+        /// 呼叫有沒有在連線結束之前回來。
+        returned_early: bool,
+        /// 連線結束之後呼叫有沒有回來。
+        returned: bool,
+    }
+
+    /// 握著 `transition` 代表一次查詢的連線還沒結束。先等到世代真的前進，才開始算
+    /// `patience`：這樣「還沒回來」不會只是因為那條執行緒還沒排到。
+    fn while_a_transport_is_running(call: fn(&Runtime), patience: Duration) -> Seen {
         let runtime = Arc::new(Runtime::new());
         let transport = runtime.transition.lock().expect("transport fence");
         let (done, waited) = mpsc::channel();
         let caller = Arc::clone(&runtime);
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             call(&caller);
             let _ = done.send(());
         });
-        let returned = waited.recv_timeout(patience).is_ok();
-        let generation = runtime.generation.load(Ordering::Acquire);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while runtime.generation.load(Ordering::Acquire) == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let invalidated = runtime.generation.load(Ordering::Acquire) == 1;
+        let returned_early = waited.recv_timeout(patience).is_ok();
         drop(transport);
-        (returned, generation)
+        let returned = returned_early || waited.recv_timeout(Duration::from_secs(10)).is_ok();
+        if returned {
+            worker.join().expect("caller thread");
+        }
+        Seen {
+            invalidated,
+            returned_early,
+            returned,
+        }
     }
 
     #[test]
     fn the_tray_discards_in_flight_work_without_waiting_for_its_transport() {
-        let (returned, generation) =
-            returns_while_a_transport_is_running(discard_in_flight, Duration::from_secs(10));
-        assert!(returned, "連線還沒結束時，全停的作廢動作沒有回來");
-        assert_eq!(generation, 1);
+        let seen = while_a_transport_is_running(discard_in_flight, Duration::from_secs(10));
+        assert!(seen.invalidated);
+        assert!(
+            seen.returned_early,
+            "連線還沒結束時，全停的作廢動作沒有回來"
+        );
     }
 
     #[test]
-    fn a_settings_save_still_waits_for_the_transport_before_it_moves_on() {
-        let (returned, generation) =
-            returns_while_a_transport_is_running(stop_intent, Duration::from_millis(300));
-        assert!(!returned, "連線還沒結束，設定頁的存檔就往下走了");
-        assert_eq!(generation, 0);
+    fn a_settings_save_invalidates_at_once_and_still_waits_for_the_transport() {
+        let seen = while_a_transport_is_running(stop_intent, Duration::from_millis(300));
+        assert!(seen.invalidated, "連線還在跑，設定頁的存檔沒有先讓它作廢");
+        assert!(!seen.returned_early, "連線還沒結束，設定頁的存檔就往下走了");
+        assert!(seen.returned, "連線結束之後，設定頁的存檔沒有回來");
     }
 }

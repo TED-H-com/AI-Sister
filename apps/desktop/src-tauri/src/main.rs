@@ -6372,7 +6372,8 @@ fn usage_public_status_set(
         .saving
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    usage_status::stop_intent(&shell.usage);
+    // 進行中的查詢先作廢，設定才寫下去。
+    usage_status::discard_in_flight(&shell.usage);
     let was_enabled = config_path().ok().and_then(|path| {
         sister_core::config::Config::load(&path)
             .ok()
@@ -6384,6 +6385,9 @@ fn usage_public_status_set(
         local_sessions_enabled,
         local_sessions_dir,
     )?;
+    // 寫完再作廢一次，並等連線結束。夾在中間開始的查詢讀到的是舊設定；少了這一步，
+    // 它會在「已關閉」回給使用者之後才連出去。
+    usage_status::stop_intent(&shell.usage);
     let stopped = usage_is_stopped(&shell);
     if enabled.get() && !stopped {
         let generation = shell.usage.generation.load(Ordering::Acquire);

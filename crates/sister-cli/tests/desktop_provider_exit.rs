@@ -92,6 +92,31 @@ fn every_usage_command_that_waits_on_a_transport_runs_off_the_main_thread() {
     }
 }
 
+/// 關掉看板之後不能再有查詢連出去，被作廢的查詢也不能把結果存下來。這幾件事靠的
+/// 都是先後次序，而桌面 crate 自己的測試只在 Windows CI 上執行。
+#[test]
+fn a_usage_settings_save_invalidates_before_and_after_it_writes() {
+    let save = body("usage_public_status_set");
+    let once = |source: &str, call: &str| {
+        assert_eq!(source.matches(call).count(), 1, "{call}");
+        source.find(call).unwrap()
+    };
+    let discard = once(&save, "usage_status::discard_in_flight(");
+    let write = once(&save, "usage_status::set_from_page(");
+    let wait = once(&save, "usage_status::stop_intent(");
+    let capture = once(&save, "shell.usage.generation.load(");
+    // 寫之前先作廢；寫完再作廢一次並等連線；之後才抄下自己那一趟的世代。
+    assert!(discard < write && write < wait && wait < capture);
+
+    // 先作廢再等：等完才作廢的話，剛結束的那一趟會被當成有效的。
+    let stop = usage_body("stop_intent");
+    assert!(once(&stop, "discard_in_flight(runtime)") < once(&stop, ".transition"));
+
+    // 排到自己才讀狀態檔，前一趟存回去的結果才算得進來。
+    let refresh = usage_body("refresh_blocking");
+    assert!(once(&refresh, "runtime.admission.lock()") < once(&refresh, "DedupStore::load("));
+}
+
 /// 這個檔案在 Windows 上讀到的是 CRLF 的原始碼。行尾不同，掃出來的東西不能不同；
 /// 上面那條曾經在 Linux 綠、在 Windows 紅。
 #[test]
