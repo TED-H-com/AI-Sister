@@ -1,5 +1,46 @@
 # HANDOFF — 交給下一位 agent（Codex）
 
+**2026-12-23 alpha.172 已出貨：**[release](https://github.com/TED-H-com/AI-Sister/releases/tag/v0.1.0-alpha.172)
+的 tag 指向 `a65868eefc260b7aa0757d4575e5f1be50871d2b`，也就是 [PR #13](https://github.com/TED-H-com/AI-Sister/pull/13)
+的 merge commit。CLI 呼叫的行程樹收尾、輸出上限與工作目錄清除集中到 `sister-core`
+（`brain.rs`、`provider_cli.rs`），桌面問答、連線測試與 `sister watch` 共用；系統匣全停先排進
+執行；設定頁的用量存檔每一筆立刻送出，桌面程式照送出的順序寫入（`usage_status::save_in_order`），
+寫入前後都作廢進行中的看板查詢；設定檔先寫好再整份換上；
+本機用量讀取器的中位掃描時間 22.286 ms → 16.037 ms，量法在 `docs/DEVELOPER_USAGE.md` 的
+Scan timing。
+[PR CI](https://github.com/TED-H-com/AI-Sister/actions/runs/51314260091) 六個工作通過；
+[主線 CI](https://github.com/TED-H-com/AI-Sister/actions/runs/51322886392) 六個工作與 CodeQL 通過；
+[tag CI](https://github.com/TED-H-com/AI-Sister/actions/runs/51322939033) 最終八個工作全部成功。
+tag 首輪 Windows 工作在原生 UIA 測試失敗：WPF fixture 讀 `request` 時撞上測試對同一個檔的改寫
+（sharing violation）；單獨重跑 Windows 後全過。之後的 `c718eccd` 讓兩支 fixture 改經 `uia-request.ps1` 讀（共享開檔、
+只讀一次），Windows 工作多一步 `scripts/check-uia-request.ps1`；
+[那一輪 CI](https://github.com/TED-H-com/AI-Sister/actions/runs/51331231931) 六個工作通過。
+Windows 原生 UIA／錄製測試通過；同輪 Setup 通過安裝／重裝／移除與 alpha.110 升級保留資料。
+簽章 fixture 全過，公開 alpha 產物仍未簽署；repo 沒有設定 `AI_SISTER_WINDOWS_PFX_BASE64` 與
+`AI_SISTER_WINDOWS_PFX_PASSWORD`。
+四個下載檔已公開，中英文官網皆指向本版；匿名下載 Setup 為 361,859,968 bytes，SHA-256
+`85869e0663b109e0a09bb87869b9d10ca82a96d35a8abf4ec4282171e10f9b68`，與 release asset 相符。
+Setup 比 alpha.171 大 81,522,614 bytes：兩支 exe 只多 148,992 與 51,712 bytes，bundled 資源只有
+`settings.js` 改動；安裝包內含建置當下抓的 WebView2 offline installer，該檔 2026-12-21 版是
+295,200,992 bytes，alpha.171 當時那份的大小沒有紀錄。
+繁中 OCR 仍是 `SKIPPED lang=en-US zh=none available=en-US`；本輪原生收據涵蓋中文 UIA 與英文 OCR。
+repo 整理：alpha.1 到 alpha.100 共 96 個 release 改標 prerelease，只動旗標；26 支未合併的舊分支
+改存成 `archive/<原名>` tag，47 支舊遠端分支與交付分支已刪；PR #7、#11、#12 的測試已併入，
+#10 由 `docs/API_REFERENCE.md` 與 `docs/DEVELOPER_USAGE.md` 取代。
+接手要知道的五件事：
+一、收掉握著管線的行程只在 Linux 做，認不到的情形寫在 `brain.rs` 的 `detached_pipe_holders` 說明；
+和這次呼叫同一個 clock tick 啟動、又握著它管線的行程會被當成可能的子孫。
+二、Linux 上改為原地重寫設定檔的那幾種情形不是一次換上：讀的人可能讀到新舊接在一起的一份，
+中斷會留下改到一半的檔案（`config.rs` 的 `rewrite_in_place`）。
+三、公開看板的作廢只在同一個桌面行程內有效。Windows 只允許一個實例；Linux 預覽版沒有這道限制，
+兩個桌面行程不會作廢對方的查詢，也不共用重置去重。通過最後一次世代檢查的查詢，仍可能在全停或
+存檔之後的幾毫秒內存檔並說出重置（`refresh_blocking` 結尾）；那段時間沒有連線。
+四、Grok 提示檔在 Windows 用 delete-on-close 開啟，Grok CLI 實際怎麼開它沒有在真機上對過。
+五、`#[cfg(windows)]` 的重試與桌面 crate 只有 Windows CI 執行過，沒有真機收據。`usage_status.rs`
+可以在 Linux 上實跑：開一個暫存 crate 用 `#[path]` 引入該檔，依賴 `sister-core`、`sister-hands`、
+`sister-usage`（`public-status`），再補一支 `advance_generation`。
+下一步依 `docs/PHASES.md` 的 Release 1.0 exit criteria；正式簽章與正式 artifact 驗收仍未關閉。
+
 **2026-10-23 alpha.171 已出貨：**[release](https://github.com/TED-H-com/AI-Sister/releases/tag/v0.1.0-alpha.171)
 的 tag 指向 `e627c5de1e5b6f96bbb41fa0b8ba1ad4716aa0c3`。整合安裝退出提示、英文 README／官網、
 動畫圖解與 Rust 1.99 相容性；Rust 1.88 支援仍通過。
