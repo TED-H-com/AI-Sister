@@ -1,4 +1,5 @@
 """Exercise the shipped WebView2 windows and native tray on a fresh hosted runner."""
+import ctypes.wintypes
 import os
 from pathlib import Path
 import subprocess
@@ -10,7 +11,7 @@ from pywinauto import Desktop
 import win32gui as gui
 import win32process
 import win32con as key
-import win32api
+from pywinauto import mouse
 
 
 def until(probe, label):
@@ -20,6 +21,8 @@ def until(probe, label):
         if value:
             return value
         time.sleep(0.1)
+    gui.EnumWindows(lambda h, _: print(gui.GetClassName(h), gui.GetWindowText(h))
+                    if win32process.GetWindowThreadProcessId(h)[1] == app.pid else True, None)
     raise RuntimeError(f"Timed out waiting for {label}")
 
 
@@ -40,20 +43,19 @@ def tray(label):
     gui.PostMessage(window("tray_icon_app"), 6002, 0, key.WM_RBUTTONUP)
     popup = window("#32768")
     menu = until(lambda: gui.SendMessage(popup, 0x1E1, 0, 0), "MN_GETHMENU")
-    import ctypes
     names = []
     for index in range(gui.GetMenuItemCount(menu)):
         name = ctypes.create_unicode_buffer(256)
         ctypes.windll.user32.GetMenuStringW(ctypes.c_void_p(menu), index, name, 256, key.MF_BYPOSITION)
         names.append(name.value)
-    selectable = [name for name in names if name]
-    target = next((i for i, name in enumerate(selectable) if name.startswith(label)), None)
+    target = next((i for i, name in enumerate(names) if name.startswith(label)), None)
     if target is None:
         raise RuntimeError(f"{label} absent from {names}")
-    for vk in [key.VK_HOME] + [key.VK_DOWN] * target + [key.VK_RETURN]:
-        win32api.keybd_event(vk, 0, 0, 0)
-        win32api.keybd_event(vk, 0, key.KEYEVENTF_KEYUP, 0)
-        time.sleep(0.06)
+    rect = ctypes.wintypes.RECT()
+    if not ctypes.windll.user32.GetMenuItemRect(None, ctypes.c_void_p(menu), target, ctypes.byref(rect)):
+        raise RuntimeError("Menu item has no bounds")
+    mouse.click(coords=((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2))
+    until(lambda: not gui.IsWindow(popup), "menu closed")
     print("tray", label, flush=True)
 
 

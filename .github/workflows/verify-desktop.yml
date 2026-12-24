@@ -25,7 +25,7 @@ jobs:
           New-NetFirewallRule -DisplayName 'Offline desktop fixture' -Program $exe -Direction Outbound -Action Block
           python -X utf8 -u scripts/check-windows-tray.py $exe
   ocr:
-    if: false
+    timeout-minutes: 20
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v7
