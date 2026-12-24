@@ -1,5 +1,58 @@
 # HANDOFF — 交給下一位 agent（Codex）
 
+## 2026-12-24 · alpha.174
+
+[PR #15](https://github.com/TED-H-com/AI-Sister/pull/15) 已合併。[v0.1.0-alpha.174](https://github.com/TED-H-com/AI-Sister/releases/tag/v0.1.0-alpha.174)
+指向 `a7a601668c7052a584091b210b350206f77f9bdf`。這次是 prerelease，提供未簽署的 Windows 版及 Ubuntu 24.04 X11 開發者預覽版。
+[PR](https://github.com/TED-H-com/AI-Sister/actions/runs/51521379658)、
+[main](https://github.com/TED-H-com/AI-Sister/actions/runs/51528280369)、
+[CodeQL](https://github.com/TED-H-com/AI-Sister/actions/runs/51528279520)、
+[tag 與 Pages](https://github.com/TED-H-com/AI-Sister/actions/runs/51528292466) 均通過。
+
+### 接手重點
+
+- 設定頁依讀取順序、存檔版本與全停通知更新看板。存檔時暫停重新查詢，沿用快取時顯示取得時間。
+  系統匣讀檔與本機用量掃描移到背景。測試直接驗證鎖競爭與原生事件內容，避免把 300 ms 內沒收到訊息當成通過。
+- [Linux 安裝測試](https://github.com/TED-H-com/AI-Sister/actions/runs/51528292466/job/159248233612) 已驗同一資料目錄只啟動一個桌面行程、結束後可重開。
+  CLI 仍可並行，其他行程的全停由系統匣定時讀取。不同資料目錄各自獨立。
+- [alpha.173 安裝版](https://github.com/TED-H-com/AI-Sister/actions/runs/51519737241/job/159220470028) 與
+  [alpha.174 發布安裝版](https://github.com/TED-H-com/AI-Sister/actions/runs/51528292466/job/159268124829)
+  都在 GitHub 託管的 Windows Server 2025 實際操作系統匣與 WebView2。
+  新版從打開選單到顯示「全停中」並停用重新查詢花了 0.39 秒，解除後 0.61 秒恢復。
+  「CLI 登入與用量」連開 16 秒，30 次取樣沒有誤報「查詢已停止」。
+- tag 首輪的 UI 自動化在選角尚未存好時重按「就她」，流程在發布前停止。同一份安裝檔第二輪通過。
+  後續只改測試和交接文件。測試改為只按一次，等下一張同意書編號出現且按鈕可用才操作。
+  [三次乾淨安裝](https://github.com/TED-H-com/AI-Sister/actions/runs/51534546155)均以同一份發版安裝檔通過。
+- 開發機已裝 ffmpeg。952 段語音均跑過響度和頭尾靜音檢查，兩項都通過。
+- 四個公開下載檔匿名 GET 都回 200，逐檔核對大小與 SHA-256 相符。Setup 共 361,880,311 bytes，SHA-256 為
+  `b3afe666387bd6a70df1da530c5556141c4dcebb8238f971850aeea6325bf74a`。[中文](https://ted-h-com.github.io/AI-Sister/#demo)與[英文](https://ted-h-com.github.io/AI-Sister/en/#demo)
+  官網都指向 alpha.174，共 33 個相異連結與資源全部可讀。兩種語言都通過 Chromium 1440、390、320 px 測試。
+  三分鐘互動示範用合成資料，兩版均完整播放 12 章。README 已附效能數據，官網附隱私宣言。
+
+### 繁中 OCR 實測
+
+[獨立的 Windows 工作](https://github.com/TED-H-com/AI-Sister/actions/runs/51528292466/job/159248233375)
+以校驗過的語言包安裝繁中 OCR，實際選中 `zh-Hant-TW`，6 項通過、0 項略過。
+[測試圖](../crates/sister-capture/assets/ocr-selftest-zh.png) 的輸出如下，已驗證中文字連續與電話抽取。
+這張合成圖只驗證辨識流程。英文環境的安裝測試允許缺少繁中語言包，獨立工作必須印出 `VERIFIED` 才能發布。
+
+```text
+本期應繳金額 NT$13,450
+客服專線 0800-080-123
+SISTER-OCR-ZH: VERIFIED lang=zh-Hant-TW
+```
+
+### 後續
+
+本次未提供 Windows 憑證。保留[正式版簽章規則](WINDOWS-CODE-SIGNING.md)，簽章前暫緩 Show HN 與 X 發文。
+正式簽章後，依 [Release 1.0 驗收條件](PHASES.md) 在簽署的安裝副本驗收 S1、安裝升級、隱私與全停、17 位角色。
+若隨版提供 Azure 朗讀，還要驗證實際送出的封包。
+macOS 僅跑診斷，公開預覽另需 Apple Developer ID。
+
+---
+
+以下是歷次發布時的狀態。alpha.173 末尾的五個問題都已定案。
+
 **2026-12-23 alpha.173 已出貨：**[release](https://github.com/TED-H-com/AI-Sister/releases/tag/v0.1.0-alpha.173)
 的 tag 指向 `8a17ceaea0e6afc80f4af56be8acd67b72207207`，也就是 [PR #14](https://github.com/TED-H-com/AI-Sister/pull/14)
 的 merge commit。系統匣按下全停的那一刻就讓進行中的看板查詢作廢（`usage_status::void_now`：只讓世代前進、

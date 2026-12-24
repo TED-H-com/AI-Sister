@@ -72,19 +72,26 @@ def controls(win):
 def verify():
     window("tray_icon_app")
     pet = find_window("AI-Sister")
-    until(lambda: "就她" in controls(pet), "first-run persona")
 
-    def launch():
+    def ready(name, sheet=None):
         current = controls(pet)
-        for name in ("就她", "不同意", "收起"):
-            if name in current:
-                print("first run", name, flush=True)
-                current[name].invoke()
-                time.sleep(0.35)
-                return None
-        return next((item for label, item in current.items() if label == "CLI 登入與用量"), None)
+        if sheet and f"同意書 {sheet} / 4" not in current:
+            return None
+        if name == "CLI 登入與用量" and "收起" in current:
+            return None
+        button = current.get(name)
+        return button if button and button.is_enabled() else None
+
     try:
-        toggle = until(launch, "CLI panel")
+        # Invoke each action exactly once. The same disabled button can stay in
+        # the UIA tree throughout a slow save. Wait for the next sheet instead.
+        until(lambda: ready("就她"), "first-run persona").invoke()
+        for sheet in range(1, 5):
+            decline = until(lambda: ready("不同意", sheet), f"consent {sheet}")
+            decline.invoke()
+            print("declined consent", sheet, flush=True)
+        until(lambda: ready("收起"), "consent completion").invoke()
+        toggle = until(lambda: ready("CLI 登入與用量"), "CLI panel")
         toggle.click_input()
 
         def loaded():
