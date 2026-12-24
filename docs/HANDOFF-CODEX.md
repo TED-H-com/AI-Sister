@@ -1,5 +1,80 @@
 # HANDOFF — 交給下一位 agent（Codex）
 
+**2026-12-23 alpha.173 已出貨：**[release](https://github.com/TED-H-com/AI-Sister/releases/tag/v0.1.0-alpha.173)
+的 tag 指向 `8a17ceaea0e6afc80f4af56be8acd67b72207207`，也就是 [PR #14](https://github.com/TED-H-com/AI-Sister/pull/14)
+的 merge commit。系統匣按下全停的那一刻就讓進行中的看板查詢作廢（`usage_status::void_now`：只讓世代前進、
+不拿鎖）；「全停中」等全停寫下之後在全停 worker 上交，engage 在那之前失敗也會交現在的樣子。查詢只在兩次
+存檔之間、世代還對的時候讀設定（`start_after_saves`）；存檔用自己寫入後那一次作廢拿到的世代回答
+（`Saved::Written`、`answer`）。`master_stop` 的 `state` 與 `stop_requested` 先讀 pending 再讀完成 latch。
+設定頁以前一個事件都收不到（設定視窗沒有 `core:event:allow-listen`），由
+`capabilities/settings-events.json` 補上；設定頁也跟著 `master-stop-changed`：全停一發出「重新查詢看板」
+就停用，一次只跑一趟。「CLI 登入與用量」不再被系統匣每 5 秒送來的狀態清成「查詢已停止」，只在進入全停時
+停下查詢，解除全停只重讀看板那一行。這些來自對 c1f2b9da 的一輪 Codex（gpt-6.3-astra xhigh）與 agy
+（gemini-4-carbon high）審查：HIGH 全修；修了的每一項都做過突變驗證；沒修的 MEDIUM 與 LOW 列在下面的待辦。
+[PR CI](https://github.com/TED-H-com/AI-Sister/actions/runs/51468191573) 六個工作與 CodeQL 通過；
+[主線 CI](https://github.com/TED-H-com/AI-Sister/actions/runs/51474528820) 六個工作與
+[CodeQL](https://github.com/TED-H-com/AI-Sister/actions/runs/51474528148) 通過；
+[tag CI](https://github.com/TED-H-com/AI-Sister/actions/runs/51474545504) 八個工作一次全部成功。
+PR 上的 CodeQL 把 `temp_path` 的參數名 `nonce` 當成加密用的 nonce，對 24620f2f 新加的測試報了 4 個
+critical；參數改名 `id`（`3bb8ee2e`）後沒有新警示。收尾時 code scanning、Dependabot、secret scanning
+的未處理警示都是 0。
+Windows 原生 UIA／錄製測試、Persona 固定 GET、Setup 安裝／重裝／移除與 alpha.110 升級保留資料都通過；
+簽章 fixture 全過，公開 alpha 產物仍未簽署（`AI_SISTER_WINDOWS_SIGNING_MODE: unsigned`）。
+四個下載檔匿名下載都是 200，大小與 SHA-256 和 release asset 相符；Setup 為 361,876,665 bytes，SHA-256
+`67faba8c726d02ba78d322c2d4f5bc92783f774c5e70dd6f5583a680785f77a4`。中英文官網都是 200、都指向本版，
+兩頁合計 32 個不同的連結與圖片都打得開。繁中 OCR 仍是 `SKIPPED lang=en-US zh=none available=en-US`：tag 那一輪
+安裝繁中語言包的步驟 8 分鐘逾時（該步驟失敗不擋工作）。
+收尾狀態：main 停在這則收據的 commit；PR 14 個（10 個合併、4 個關閉、0 個開著）；遠端分支只有
+`main`；tag 198 個；release 164 個，全部是 prerelease；open issue 0。
+
+接手要知道的六件事：
+一、收掉握著管線的行程只在 Linux 做，認不到的情形寫在 `brain.rs` 的 `detached_pipe_holders` 說明；
+和這次呼叫同一個 clock tick 啟動、又握著它管線的行程會被當成可能的子孫。
+二、Linux 上改為原地重寫設定檔的那幾種情形不是一次換上：讀的人可能讀到新舊接在一起的一份，
+中斷會留下改到一半的檔案（`config.rs` 的 `rewrite_in_place`）。
+三、公開看板的世代作廢只在同一個桌面行程內有效。別的行程發出的全停（`sister stop-all`、另一個桌面
+行程的系統匣）由 `Fetched::commit` 取全停邊界擋住；別的行程存設定不會作廢這個行程的查詢。Windows 只
+允許一個實例；Linux 預覽版可以同時開兩個桌面行程，兩邊也不共用重置去重。按下全停或開始存檔時已經在
+交結果的那一趟會交完，但一定在全停寫下、新設定寫入之前。
+四、Grok 提示檔在 Windows 用 delete-on-close 開啟，Grok CLI 實際怎麼開它沒有在真機上對過。
+五、`#[cfg(windows)]` 的重試與桌面 crate 只有 Windows CI 執行過，沒有真機收據。`usage_status.rs`
+可以在 Linux 上實跑：開一個暫存 crate 用 `#[path]` 引入該檔，依賴 `sister-core`、`sister-hands`、
+`sister-usage`（`public-status`），再補一支 `advance_generation`。
+六、視窗要聽事件，`capabilities/` 裡要有一張給那個視窗 `core:event:allow-listen` 的表。少了它，那個視窗
+的每一個 `listen` 都會被拒絕；程式把這個錯吞掉，畫面不會說。`check-settings-say.mjs` 的 ㊲ᶠ 只檢查設定頁。
+
+待辦（不必等 Ted，照 AGENTS.md 的「出問題再回頭修」排）：
+- 設定頁幾個窄情境，兩邊的字都是真的，所以沒修：較舊的事件重讀可能蓋掉較新的重新查詢回答；
+  和存檔重疊的重新查詢，回答不畫，以存檔的回答為準；被作廢的重新查詢在存檔途中回來，存檔後的補讀會把
+  「這是即時結果」換成存著的那一份；打開看板後馬上再存一次，第二次回答「這次沒有送出 GET」（冷卻中）；
+  「用量設定沒有存好」那一句不會被和卡上同一份的事件清掉，要等卡上換成另一份、重新查詢或下一次存檔。
+- 主執行緒上的檔案讀取：`refresh_tray` 每 5 秒在主執行緒讀心跳、暫停、手與全停狀態檔；
+  `usage_status_read` 是同步 command，開了本機用量就在主執行緒掃 session 目錄。卡頓沒量過；要改就把
+  讀取搬到 worker，只留選單更新在主執行緒。
+- 解除全停沒有原生用量事件，設定頁與 CLI 面板靠 `master-stop-changed` 重讀。別的行程全停時，同一世代
+  的舊畫面若晚到，設定頁卡上可能短暫畫成運作中（重新查詢鈕仍停用），下一次 5 秒的狀態會重讀。
+- `voiding_for_a_stop_does_not_wait_for_a_transport` 與 `a_stop_is_not_requested_while_a_result_is_being_handed_over`
+  的 300 ms 觀察窗，在被觀察的執行緒被排程器擱著時可能假綠。
+- `check-settings-say.mjs` ㊲ᵇ「開啟看板的存檔途中略過的事件」那組送的 `usage-status-changed` 沒有 payload；
+  原生端每次都帶畫面。
+- 開發機沒有 ffmpeg，`check-persona-voice-loudness` 與 `check-persona-voice-edges` 只在 CI 跑。
+- `docs/PHASES.md` 的 Release 1.0 exit criteria 還沒勾的，都要在正式 Windows artifact 上走：code-signed
+  安裝與升級、S1 主流程、四張同意書／擷取排除／刪除／匯出、跨 capture／brain／hands 的全停、17 位角色的
+  立繪與 tap-line 抽聽；露出 Azure 的話還要 packet trace。不擋 tag 的發布物料（README benchmark 表、
+  隱私宣言、3 分鐘 demo）也還沒做。
+
+待 Ted 回答（答案會改變下一步，接手的人不要自己猜）：
+1. 簽章：要不要提供 Windows 簽章憑證（填 `AI_SISTER_WINDOWS_PFX_BASE64`、`AI_SISTER_WINDOWS_PFX_PASSWORD`
+   兩個 secret）？沒有的話 release 只能繼續是未簽署的 prerelease（CI 拒絕不帶 `-` 的 tag 發未簽署產物），
+   Release 1.0 的 Windows GA 也關不了。macOS Public Preview 另外要 Apple Developer ID 才有 notarized
+   artifact，但它不擋 Windows GA。
+2. 下一段先做什麼：往 Release 1.0 推，還是先清上面的待辦或做新功能？對外發文（Show HN／X）要等簽章嗎？
+3. Linux 桌面要不要和 Windows 一樣只准開一個實例？要的話第三件事的 Linux 那半就關掉。
+4. alpha.173 能不能在你的 Windows 上驗：系統匣全停後設定頁立刻寫「全停中」、重新查詢鈕停用，解除後
+   恢復；「CLI 登入與用量」開著超過 10 秒不會變成「查詢已停止」。要不要順便裝繁中 OCR 語言包補一張
+   繁中 OCR 收據？簽章之後，Release 1.0 的正式 artifact 驗收你打算什麼時候做？
+5. 開發機可以裝 ffmpeg 嗎？裝了那兩支語音檢查就能在本機跑。
+
 **2026-12-23 alpha.172 已出貨：**[release](https://github.com/TED-H-com/AI-Sister/releases/tag/v0.1.0-alpha.172)
 的 tag 指向 `a65868eefc260b7aa0757d4575e5f1be50871d2b`，也就是 [PR #13](https://github.com/TED-H-com/AI-Sister/pull/13)
 的 merge commit。CLI 呼叫的行程樹收尾、輸出上限與工作目錄清除集中到 `sister-core`
@@ -27,18 +102,6 @@ Setup 比 alpha.171 大 81,522,614 bytes：兩支 exe 只多 148,992 與 51,712 
 repo 整理：alpha.1 到 alpha.100 共 96 個 release 改標 prerelease，只動旗標；26 支未合併的舊分支
 改存成 `archive/<原名>` tag，47 支舊遠端分支與交付分支已刪；PR #7、#11、#12 的測試已併入，
 #10 由 `docs/API_REFERENCE.md` 與 `docs/DEVELOPER_USAGE.md` 取代。
-接手要知道的五件事：
-一、收掉握著管線的行程只在 Linux 做，認不到的情形寫在 `brain.rs` 的 `detached_pipe_holders` 說明；
-和這次呼叫同一個 clock tick 啟動、又握著它管線的行程會被當成可能的子孫。
-二、Linux 上改為原地重寫設定檔的那幾種情形不是一次換上：讀的人可能讀到新舊接在一起的一份，
-中斷會留下改到一半的檔案（`config.rs` 的 `rewrite_in_place`）。
-三、公開看板的作廢只在同一個桌面行程內有效。Windows 只允許一個實例；Linux 預覽版沒有這道限制，
-兩個桌面行程不會作廢對方的查詢，也不共用重置去重。通過最後一次世代檢查的查詢，仍可能在全停或
-存檔之後的幾毫秒內存檔並說出重置（`refresh_blocking` 結尾）；那段時間沒有連線。
-四、Grok 提示檔在 Windows 用 delete-on-close 開啟，Grok CLI 實際怎麼開它沒有在真機上對過。
-五、`#[cfg(windows)]` 的重試與桌面 crate 只有 Windows CI 執行過，沒有真機收據。`usage_status.rs`
-可以在 Linux 上實跑：開一個暫存 crate 用 `#[path]` 引入該檔，依賴 `sister-core`、`sister-hands`、
-`sister-usage`（`public-status`），再補一支 `advance_generation`。
 下一步依 `docs/PHASES.md` 的 Release 1.0 exit criteria；正式簽章與正式 artifact 驗收仍未關閉。
 
 **2026-10-23 alpha.171 已出貨：**[release](https://github.com/TED-H-com/AI-Sister/releases/tag/v0.1.0-alpha.171)
