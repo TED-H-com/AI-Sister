@@ -1,0 +1,30 @@
+name: Windows artifact verification
+on:
+  push:
+    branches: [release/alpha.174]
+permissions:
+  contents: read
+jobs:
+  tray:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python -m pip install playwright==1.56.0 pywin32==311
+      - shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'sister-desktop.exe'
+          curl.exe -fLsS -o $exe https://github.com/TED-H-com/AI-Sister/releases/download/v0.1.0-alpha.173/sister-desktop.exe
+          if ($LASTEXITCODE -or (Get-FileHash $exe).Hash -ne '72b025f260da059c485123ddfa5426641094d43ea1eeb5ea4ba282763683fb6c') { throw 'Unexpected binary' }
+          New-NetFirewallRule -DisplayName 'Offline desktop fixture' -Program $exe -Direction Outbound -Action Block
+          python -u scripts/check-windows-tray.py $exe
+  ocr:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/install-zh-tw-ocr.ps1
+      - run: cargo test -p sister-capture --test windows_ocr --locked -- --nocapture
