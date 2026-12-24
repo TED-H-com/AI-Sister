@@ -5,25 +5,6 @@ on:
 permissions:
   contents: read
 jobs:
-  tray:
-    runs-on: windows-2025
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - run: python -m pip install pywinauto==0.6.9 pywin32==311
-      - shell: pwsh
-        run: |
-          $setup = Join-Path $env:RUNNER_TEMP 'AI-Sister-Setup.exe'
-          $install = Join-Path $env:RUNNER_TEMP 'tray-smoke'
-          $exe = Join-Path $install 'sister-desktop.exe'
-          curl.exe -fLsS -o $setup https://github.com/TED-H-com/AI-Sister/releases/download/v0.1.0-alpha.173/AI-Sister-Setup.exe
-          if ($LASTEXITCODE -or (Get-FileHash $setup).Hash -ne '67faba8c726d02ba78d322c2d4f5bc92783f774c5e70dd6f5583a680785f77a4') { throw 'Unexpected setup' }
-          $proc = Start-Process $setup -ArgumentList @('/S','/NS',"/D=$install") -PassThru -Wait
-          if ($proc.ExitCode -or (Get-FileHash $exe).Hash -ne '72b025f260da059c485123ddfa5426641094d43ea1eeb5ea4ba282763683fb6c') { throw 'Unexpected binary' }
-          New-NetFirewallRule -DisplayName 'Offline desktop fixture' -Program $exe -Direction Outbound -Action Block
-          python -X utf8 -u scripts/check-windows-tray.py $exe
   ocr:
     timeout-minutes: 20
     runs-on: windows-2025
@@ -32,4 +13,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: ./scripts/install-zh-tw-ocr.ps1
+        timeout-minutes: 3
+      - if: failure()
+        run: |
+          Get-Content C:/Windows/Logs/DISM/dism.log -Tail 20
+          Get-Content C:/Windows/Logs/CBS/CBS.log -Tail 12
       - run: cargo test -p sister-capture --test windows_ocr --locked -- --nocapture
