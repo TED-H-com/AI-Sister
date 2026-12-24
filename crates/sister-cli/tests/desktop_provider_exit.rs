@@ -122,14 +122,21 @@ fn tray_enqueues_stop_before_anything_that_can_wait() {
     // 作廢只排在「正在交出結果」那一段後面，不碰連線握著的那把，也不碰存檔和排隊的鎖；
     // 拿到鎖之後才讓世代前進。
     let discard = usage_body("discard_in_flight");
-    assert_eq!(discard.matches(".lock()").count(), 1, "{discard}");
-    let lock = discard.find("runtime.commit.lock()").unwrap();
+    assert!(
+        usage_body("ordered_lock")
+            .ends_with("lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner)")
+    );
+    assert!(!discard.contains(".lock()"));
+    assert_eq!(discard.matches("ordered_lock(").count(), 1, "{discard}");
+    let lock = discard
+        .find("let_commit=ordered_lock(&runtime.commit)")
+        .unwrap();
     assert!(
         lock < discard.find("advance_generation(").unwrap(),
         "{discard}"
     );
     let waiting = usage_body("wait_for_transport");
-    assert!(waiting.contains(".transition") && waiting.contains(".lock()"));
+    assert!(waiting.contains("drop(ordered_lock(&runtime.transition))"));
 }
 
 /// 一趟查詢的結果（狀態檔、畫面、角色那一句）只在 commit 裡交出去，作廢也排同一把鎖。
@@ -347,7 +354,7 @@ fn a_usage_settings_save_writes_in_order_then_waits_before_it_answers() {
     // 寫設定，沒排在它後面的查詢會拿中間那一代、讀到還沒改的設定。
     let start = usage_body("start_after_saves");
     let steps = [
-        once(&start, "let_saving=runtime.saving.lock()"),
+        once(&start, "let_saving=ordered_lock(&runtime.saving)"),
         once(
             &start,
             "ifruntime.generation.load(Ordering::Acquire)!=expected_generation{returnNone;}",
@@ -499,4 +506,28 @@ fn both_desktop_exit_paths_drain_cli_workers() {
     ] {
         assert!(body(worker).contains("cli_workers.begin("), "{worker}");
     }
+}
+
+#[test]
+fn tray_and_usage_scans_run_outside_the_ui_thread() {
+    let reads = commands_calling(MAIN, &["usage_status::read_view("]);
+    assert!(reads.iter().any(|(name, _)| name == "fn usage_status_read"));
+    for (signature, attribute) in reads {
+        assert_eq!(attribute, "(async)]", "{signature}");
+    }
+    let request = body("refresh_tray");
+    assert!(request.contains(".try_send(())"));
+    let worker = body("tray_worker");
+    let (before, paint) = worker.split_once(".run_on_main_thread(").unwrap();
+    for read in [
+        "heartbeat::presence(",
+        "pause::is_paused(",
+        "kill_switch::tray_hands_labels(",
+        "master_stop_phase(",
+    ] {
+        assert!(before.contains(read), "{read}");
+        assert!(!request.contains(read) && !paint.contains(read), "{read}");
+    }
+    assert!(paint.contains("app.emit(MASTER_STOP_CHANGED_EVENT,phase)"));
+    assert!(body("main").contains(".spawn(move||tray_worker(ticker,requests))"));
 }

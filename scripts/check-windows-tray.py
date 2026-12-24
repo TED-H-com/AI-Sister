@@ -6,12 +6,10 @@ import subprocess
 import sys
 import time
 
-
-from pywinauto import Desktop
+from pywinauto import Desktop, mouse
 import win32gui as gui
 import win32process
 import win32con as key
-from pywinauto import mouse
 
 
 def until(probe, label):
@@ -29,10 +27,12 @@ def until(probe, label):
 def window(name):
     def lookup():
         matches = []
+
         def visit(hwnd, _):
             if gui.GetClassName(hwnd) == name and win32process.GetWindowThreadProcessId(hwnd)[1] == app.pid:
                 matches.append(hwnd)
             return True
+
         gui.EnumWindows(visit, None)
         return next(iter(matches), None)
     return until(lookup, name)
@@ -73,6 +73,7 @@ def verify():
     window("tray_icon_app")
     pet = find_window("AI-Sister")
     until(lambda: "就她" in controls(pet), "first-run persona")
+
     def launch():
         current = controls(pet)
         for name in ("就她", "不同意", "收起"):
@@ -85,16 +86,21 @@ def verify():
     try:
         toggle = until(launch, "CLI panel")
         toggle.click_input()
+
         def loaded():
             current = controls(pet)
             return "重新查詢" in current and any("claude" in row and "尚未查詢" not in row for row in current)
         until(loaded, "CLI rows")
         start = time.monotonic()
+        samples = 0
         while time.monotonic() - start < 16:
             current = controls(pet)
             assert "重新查詢" in current and not any("查詢已停止" in row for row in current)
+            samples += 1
             time.sleep(0.5)
-        print("CLI remained open for 16s", flush=True)
+        assert samples >= 3 and loaded()
+        assert not any("查詢已停止" in row for row in controls(pet))
+        print(f"CLI remained open for 16s ({samples} samples)", flush=True)
     except Exception:
         print([(name[:50], w.element_info.control_type) for name, w in controls(pet).items()][:40])
         raise
@@ -105,6 +111,7 @@ def verify():
     for action, stopped in [("全部停止", True), ("解除全停", False)]:
         start = time.monotonic()
         tray(action)
+
         def matched():
             current = controls(settings)
             return (any("全停中" in label for label in current) == stopped
@@ -118,6 +125,8 @@ def verify():
 if __name__ == "__main__":
     if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         sys.exit("Requires a disposable GitHub-hosted runner")
+    if not __debug__:
+        sys.exit("Run with assertions enabled")
     config = Path(os.environ["APPDATA"]) / "ted-h/AI-Sister/config/config.toml"
     config.parent.mkdir(exist_ok=True, parents=True)
     with config.open("x") as f:

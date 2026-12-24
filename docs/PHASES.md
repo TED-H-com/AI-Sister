@@ -911,7 +911,9 @@ Release 1.0 必做、使用者 opt-in 的產品面。主動性繼續用預算和
 - [ ] a/b 類開口的可驗證正確率 ≥ 90%（這兩類使用者能立刻驗證）。
 - [ ] macOS Public Preview 走完上述最小合約；完整 P0/P1 exit criteria（足跡預算
       含電池項）改作它升為正式支援的 gate，不再是 Release 1.0 blocker。
-- [ ] 發布物料：README benchmark 表 + 隱私宣言 + 3 分鐘 demo（回憶秒答 + 一次克制的開口）。
+- [x] 發布物料（alpha.174）：[README 效能表](../README.md#效能實測)、
+      [隱私宣言](https://ted-h-com.github.io/AI-Sister/#privacy)、
+      [三分鐘互動示範](https://ted-h-com.github.io/AI-Sister/#demo)（合成帳單本機搜尋與一次模擬重置提醒）。
 - [x] ~~**正式發布的兩個條件**〔舊定案，Grok〕：(1) 你自己願意整天開著它；
       (2) 一個陌生人 10 分鐘內裝得起來。兩者皆真才按下發布鍵。~~
       2026-09-06 由前段可逐項驗收的 Release 1.0 合約取代；這兩項保留作產品成功

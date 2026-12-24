@@ -106,17 +106,9 @@ fn ocr_runs_at_all_from_an_unpackaged_exe() {
 /// 樣——而中文是這個產品的主要語言，這整支檔案的第二個存在理由就是它。
 /// alpha.35 就是這樣帶著一句沒發生過的驗證發出去的。
 ///
-/// 但也不能照抄 [`skip_without_ocr`] 那個 `assert!(CI.is_err())`：GitHub 的
-/// windows runner 裝不上 `Language.OCR~~~zh-TW`（那一步跑滿八分鐘還沒好，見
-/// ci.yml），那樣 CI 會永遠紅，而永遠紅的燈跟沒有燈是同一個東西。
-///
-/// 所以改成**要簽名**：想跳過中文，環境裡必須有 `SISTER_OCR_ZH_ABSENT=1`。
-/// ci.yml 簽了一次，旁邊寫著為什麼；而任何沒簽的機器——包括開發機和 Ted 的
-/// Windows——少了中文就是紅的，因為在那些機器上這確實是壞的。
-///
-/// 另外印一行給機器讀的記號。跳過與否是 CI log 裡唯一分得出這兩種結果的字，
-/// 而那一步會拿它去掛 GitHub 的 annotation：發版那一輪到底有沒有驗到中文，
-/// 要能在 run 摘要最上面看到，不是埋在三千行 log 裡。
+/// Windows 安裝包工作要在原始英文環境執行，只有這一組可用
+/// `SISTER_OCR_ZH_ABSENT=1` 允許缺席。獨立的 windows_ocr 工作安裝繁中功能，
+/// 不設豁免，還要求測試輸出 SISTER-OCR-ZH: VERIFIED。
 ///
 /// **「沒挑到中文」有兩種原因，而它們要的下一步剛好相反。** 上一版只看
 /// `chosen`，於是兩種都印同一行、CI 也都掛同一則「這台 runner 沒有 zh-TW

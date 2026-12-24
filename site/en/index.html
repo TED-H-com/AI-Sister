@@ -69,7 +69,8 @@
               View source <span aria-hidden="true">↗</span>
             </a>
           </div>
-          <p class="release-line">__TAG__ · Windows 10+ · Ubuntu 24.04 X11 · macOS 14+: no public installer yet · Apache-2.0 · Interface in Traditional Chinese, voices in Mandarin</p>
+          <p class="release-line"><a class="tour-link" href="#demo">Watch the 3-minute demo →</a></p>
+          <p class="release-line">__TAG__ · Unsigned Windows build · Windows 10+ · Ubuntu 24.04 X11 · macOS 14+: no public installer yet · Apache-2.0 · Interface in Traditional Chinese, voices in Mandarin</p>
         </div>
 
         <div class="hero-product" aria-label="AI-Sister interface preview">
@@ -123,6 +124,118 @@
         <p><b>&lt;100ms</b><span>local recall target</span></p>
         <p><b>17</b><span>offline characters</span></p>
         <p><b>544</b><span>bundled everyday voice lines</span></p>
+      </section>
+
+      <section class="section" id="demo" aria-label="Bill replay demo">
+        <div class="tour" data-tour>
+          <header><strong>Three-minute demo</strong><span>Synthetic data · Selected local results</span></header>
+          <div aria-live="polite" aria-atomic="true">
+            <article>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 01 — 12</b>
+                <h3>Find a bill</h3><p>You closed the bill yesterday. Can you still find the support number and amount due? Follow the same example from first sight to source.</p></div>
+              <div class="tour-output"><code>bill-lookup.json</code><pre>00:00   chrome.exe
+00:16   keepassxc
+00:24   *netbank*
+00:32   code.exe
+00:52   slack.exe</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 02 — 12</b>
+                <h3>Replay one minute</h3><p>The fixture already contains text. Replay reads eight steps and checks every half second without capturing your screen.</p></div>
+              <div class="tour-output"><code>sister replay scenarios/bill-lookup.json --interval-ms 500</code><pre>8 steps  /  60 s  /  500 ms
+
+00:00   chrome.exe
+        中華電信 客戶服務 - 帳單查詢</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 03 — 12</b>
+                <h3>Keep the original text</h3><p>The first record has two phone numbers. A search can find both. Only the original labels tell you which one reaches support.</p></div>
+              <div class="tour-output"><code>chrome.exe   /   frame #1</code><pre>中華電信 帳單查詢
+門號 0912-345-678
+本期應繳金額 NT$13,450
+繳費期限 2026/08/25
+客服專線 0800-080-123</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 04 — 12</b>
+                <h3>Skip sensitive windows</h3><p>The password manager appears at 16 seconds, followed by online banking. Both match exclusions. The audit records why each interval was skipped.</p></div>
+              <div class="tour-output"><code>sister stats</code><pre>00:16   excluded app: keepassxc
+00:24   excluded url: *netbank*</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 05 — 12</b>
+                <h3>Look up both numbers</h3><p>Query 電話 (phone). Both matches point to the first record. The results show normalized numbers alongside their original formatting.</p></div>
+              <div class="tour-output"><code>sister query 電話</code><pre>+886800080123   0800-080-123
+↳ phone · chrome.exe · frame #1
+
++886912345678   0912-345-678
+↳ phone · chrome.exe · frame #1</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 06 — 12</b>
+                <h3>Check the label</h3><p>Compare the results with the first record. 客服專線 marks the support line. 門號 labels the other number as the mobile line.</p></div>
+              <div class="tour-output"><code>frame #1   /   chrome.exe</code><pre>客服專線   0800-080-123
+           ↑ Support
+
+門號       0912-345-678
+           ↑ Mobile</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 07 — 12</b>
+                <h3>Find the amount due</h3><p>How much did the bill say? Query 金額 (amount). The result contains a structured fact and a matching text passage.</p></div>
+              <div class="tour-output"><code>sister query 金額 · 2.4 ms (this local run)</code><pre>TWD:13450    NT$13,450
+↳ money · chrome.exe · frame #1
+
+本期應繳金額 NT$13,450</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 08 — 12</b>
+                <h3>A bill is not a receipt</h3><p>The bill shows an amount due. The banking page was excluded. An empty search cannot tell you whether the payment went through.</p></div>
+              <div class="tour-output"><code>sister query 網路銀行</code><pre>0 results
+
+1 × excluded url: *netbank*
+1 × excluded app: keepassxc</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 09 — 12</b>
+                <h3>Return to the editor</h3><p>At 32 seconds the editor returns. Search by error code to recover the filename and the message from that moment.</p></div>
+              <div class="tour-output"><code>sister query E0308</code><pre>code.exe · db.rs - AI-Sister
+error[E0308]: mismatched types
+expected `i64`, found `u64`
+↳ ocr · frame #2</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 10 — 12</b>
+                <h3>Count the records</h3><p>Duplicates are folded together. This replay retained four frame records with text and no screenshot files.</p></div>
+              <div class="tour-output"><code>sister stats</code><pre> 4   retained frames
+84   duplicates
+ 9   text chunks
+10   facts
+ 0 B image files</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 11 — 12</b>
+                <h3>One quiet reminder</h3><p>In this separate simulation, the public board and character reactions are both enabled. A newly confirmed event triggers one line. The same event comes back in silence.</p></div>
+              <div class="tour-output"><code>LimitReset · CC BY 4.0 · Simulation</code><pre>“The board confirmed a Codex reset. This global notice says nothing about your personal quota.”
+
+Same event → 0 new reminders</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 12 — 12</b>
+                <h3>Try the same search</h3><p>From the repository, replay into a fresh directory and look up the amount. Replace 金額 with 電話 to find both phone numbers.</p></div>
+              <div class="tour-output"><code>Terminal</code><pre>sister --data-dir ./demo replay scenarios/bill-lookup.json --interval-ms 500
+
+sister --data-dir ./demo query 金額</pre></div>
+            </article>
+          </div>
+          <div class="tour-controls">
+            <button type="button" data-play data-pause="Pause" data-restart="Replay">Play</button>
+            <button type="button" data-prev aria-label="Previous chapter">←</button>
+            <button type="button" data-next aria-label="Next chapter">→</button>
+            <input type="range" min="0" max="180" value="0" aria-label="Position in seconds" />
+            <output>0:00 / 3:00</output>
+          </div>
+        </div>
       </section>
 
       <section class="section memory-section" id="memory">
@@ -278,6 +391,14 @@
           <h2>Memory stays on this computer.<br />Each door <span>opens on its own and closes anytime.</span></h2>
         </div>
 
+        <details class="privacy-statement">
+          <summary>Privacy statement · What can leave this computer?</summary>
+          <p>AI-Sister sends no telemetry or crash reports. When recording is enabled, OCR text, window details and memory stay in local storage. Saving screenshots requires separate consent. Foreground exclusions can still leave background windows visible.</p>
+          <p>With permission, your chosen CLI receives questions, matching text, sources and text for background interpretation. It may pass them to its provider. Optional Azure speech sends each new answer body and each manual replay, including any personal details in that text.</p>
+          <p>Asset downloads and the public reset board use fixed addresses. Local Taiwanese speech passes text to a service on this computer. An explicitly configured Discord watch report contains status without your question or screen text.</p>
+          <p>Stop all blocks new activity. It cannot recall data already sent. Preview and delete a time range from the timeline. Separate exports remain. <a href="https://github.com/TED-H-com/AI-Sister/blob/__TAG__/docs/PRIVACY.md">Detailed data boundaries in Chinese ↗</a></p>
+        </details>
+
         <div class="privacy-flow">
           <article>
             <span class="flow-number">1</span>
@@ -389,7 +510,7 @@
           <h2>Install, consent, <span>then ask her.</span></h2>
         </div>
         <ol class="steps">
-          <li><span>01</span><div><b>Download the installer</b><p>Setup for Windows, the .deb for Ubuntu 24.04 X11. macOS has no public installer yet. The app itself is in Traditional Chinese.</p></div></li>
+          <li><span>01</span><div><b>Download the installer</b><p>Unsigned Setup for Windows, the .deb for Ubuntu 24.04 X11. macOS has no public installer yet. The app itself is in Traditional Chinese.</p></div></li>
           <li><span>02</span><div><b>Choose your consents</b><p>Turn on local recording first; decide on frame storage and CLI reading separately.</p></div></li>
           <li><span>03</span><div><b>Start asking</b><p>Ask what you were doing yesterday. Every fact comes with its source.</p></div></li>
         </ol>
@@ -399,7 +520,7 @@
             <p>Setup includes the desktop app, the CLI, and the WebView2 offline installer.</p>
           </article>
           <article class="platform-card">
-            <div><h3>Ubuntu 24.04 X11</h3><span class="platform-ready">Available</span></div>
+            <div><h3>Ubuntu 24.04 X11 · Developer Preview</h3><span class="platform-ready">Available</span></div>
             <p>The .deb installs the desktop app, the CLI, AT-SPI, and local Tesseract.</p>
           </article>
           <article class="platform-card platform-macos">
