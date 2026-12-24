@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: python -m pip install playwright==1.56.0 pywin32==311
+      - run: python -m pip install pywinauto==0.6.9 pywin32==311
       - shell: pwsh
         run: |
           $setup = Join-Path $env:RUNNER_TEMP 'AI-Sister-Setup.exe'
@@ -23,7 +23,7 @@ jobs:
           $proc = Start-Process $setup -ArgumentList @('/S','/NS',"/D=$install") -PassThru -Wait
           if ($proc.ExitCode -or (Get-FileHash $exe).Hash -ne '72b025f260da059c485123ddfa5426641094d43ea1eeb5ea4ba282763683fb6c') { throw 'Unexpected binary' }
           New-NetFirewallRule -DisplayName 'Offline desktop fixture' -Program $exe -Direction Outbound -Action Block
-          python -u scripts/check-windows-tray.py $exe
+          python -X utf8 -u scripts/check-windows-tray.py $exe
   ocr:
     if: false
     runs-on: windows-2025
