@@ -66,12 +66,21 @@ def ready():
 
 
 def verify():
-    until(ready, "WebView2")
+    try:
+        until(ready, "WebView2")
+    except RuntimeError:
+        print("desktop exit", app.poll())
+        gui.EnumWindows(lambda h, _: print(gui.GetClassName(h), gui.GetWindowText(h))
+                        if win32process.GetWindowThreadProcessId(h)[1] == app.pid else True, None)
+        for log in config.parent.parent.rglob("desktop.log"):
+            print(log.read_text(encoding="utf-8", errors="replace")[-2000:])
+        raise
     with sync_playwright() as pw:
         browser = pw.chromium.connect_over_cdp("http://127.0.0.1:9222")
         def page(path):
             return until(lambda: next((p for c in browser.contexts for p in c.pages
                                       if "tauri.localhost" in p.url and p.url.endswith(path)), None), path)
+        print([p.url for c in browser.contexts for p in c.pages])
         pet = page("/")
         pet.locator("[data-cli-status] summary").click()
         pet.wait_for_function("""() => document.querySelector('[data-cli-status]').open &&
