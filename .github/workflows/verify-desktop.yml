@@ -6,16 +6,16 @@ permissions:
   contents: read
 jobs:
   ocr:
-    timeout-minutes: 20
+    timeout-minutes: 30
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: ./scripts/install-zh-tw-ocr.ps1
-        timeout-minutes: 3
+        timeout-minutes: 6
       - if: failure()
         run: |
           Get-Content C:/Windows/Logs/DISM/dism.log -Tail 20
-          Get-Content C:/Windows/Logs/CBS/CBS.log -Tail 12
+          Get-Content C:/Windows/Logs/CBS/CBS.log -Tail 120
       - run: cargo test -p sister-capture --test windows_ocr --locked -- --nocapture
