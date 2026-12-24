@@ -3851,7 +3851,7 @@ const sameUsage = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     counts.settled === 1 &&
       h.publicBox.checked === true &&
       h.reactionBox.checked === true &&
-      h.refreshDisabled() === false &&
+      h.refreshDisabled() === true &&
       !latestText.includes("沒有存好"),
     { settled: counts.settled, controls: usageControls(h), text: latestText },
   );
@@ -4201,36 +4201,22 @@ async function usageReadBeforeSave() {
 }
 
 {
-  // 存檔途中按「重新查詢」，查詢在存檔回來之後才回。
   const h = await openHeldUsage();
-  const { p, held, counts, boards, readCount, text } = h;
+  const { p, held, boards } = h;
   p.setUsage({ enabled: true });
   await p.emit("usage-status-changed");
   h.reactionBox.checked = true;
   await p.act("[data-usage-reaction]", { event: "change" });
   boards.hold = true;
-  const queried = await p.act("[data-usage-refresh]");
-  check(
-    "前提：查詢在存檔途中送出、扣著，查到的角色反應是存檔之前的關",
-    queried === true && counts.pending === 1 && boards.held.length === 1 && boards.held[0].snap.reaction_enabled === false,
-    { queried, pending: counts.pending, held: boards.held.length },
-  );
-  held[0]?.ok();
+  await p.act("[data-usage-refresh]");
+  check("存檔途中重新查詢停用，沒有送出", h.refreshDisabled() && boards.held.length === 0);
+  held[0].ok();
   await tick();
-  const savedText = text();
-  const before = readCount();
-  boards.held[0]?.ok();
+  check("存檔完成後重新查詢恢復", !h.refreshDisabled());
+  await p.act("[data-usage-refresh]");
+  check("重新查詢讀到剛才存下的角色反應", boards.held[0]?.snap.reaction_enabled === true);
+  boards.held[0].ok();
   await tick();
-  check(
-    "前提：查詢在存檔存好之後才回",
-    boards.released === 1 && counts.pending === 0 && held[0]?.stored?.reaction_enabled === true,
-    { released: boards.released, pending: counts.pending },
-  );
-  check(
-    "存檔途中送出的查詢晚到不重畫：角色反應留在開，也不多讀",
-    h.reactionBox.checked === true && text() === savedText && readCount() === before,
-    { controls: usageControls(h), savedText, now: text(), reads: readCount() - before },
-  );
 }
 
 {
@@ -4653,36 +4639,49 @@ console.log("㊲ᵇ Usage 只有他剛才那一下的回答才說「這次」；
 }
 
 {
-  // 開啟看板的那一筆存檔送了 GET；途中略過的事件在存檔回來後補讀，讀回來的是
-  // 存著的那一份（cache）。補讀畫上去之後不能說「這次沒有送出 GET」。
-  const lastSuccess = 1_757_644_836_000;
-  const h = await openHeldUsage();
-  const { p, held, readCount, text } = h;
-  h.publicBox.checked = true;
+  const live = { ...USAGE_OFF, enabled: true, generation: 2, served_from: "network",
+    board_live: true, products: [], last_success_unix_ms: 1_757_644_836_000 };
+  let finish;
+  const p = await open({ onUsageSet: () => new Promise(resolve => { finish = resolve; }) });
+  p.node("[data-usage-public-enabled]").checked = true;
   await p.act("[data-usage-public-enabled]", { event: "change" });
-  await p.emit("usage-status-changed");
-  const before = readCount();
-  held[0]?.ok();
-  // 原生端存回去的狀態檔：補讀讀回來的是 cache，查到時間就是這一筆存檔的 GET。
-  p.setUsage({
-    ...USAGE_OFF,
-    enabled: true,
-    served_from: "cache",
-    board_live: true,
-    products: [],
-    last_success_unix_ms: lastSuccess,
-  });
+  const before = calls(p, "usage_status_read").length;
+  await p.emit("usage-status-changed", { ...live });
+  p.setUsage({ ...live, served_from: "cache" });
+  finish({ ...live });
   await tick();
-  check(
-    "前提：存檔回來之後補讀剛好一次",
-    readCount() === before + 1,
-    { reads: readCount() - before },
-  );
-  check(
-    "補讀畫的是存著的那一份：帶查到時間，不說這次沒有送出 GET",
-    text().includes("2025-09-12 02:40 UTC") && !text().includes("這次"),
-    text(),
-  );
+  check("開啟看板收到同一份原生事件，保留即時結果", calls(p, "usage_status_read").length === before &&
+    p.node("[data-usage-state]").textContent.includes("即時結果"));
+}
+
+for (const fail of [false, true]) {
+  const h = await openHeldUsage();
+  h.p.setUsage({ ...USAGE_OFF, enabled: true });
+  await h.p.emit("usage-status-changed");
+  h.reads.hold = true;
+  await h.p.emit("usage-status-changed", { ...USAGE_OFF, enabled: true, generation: 1 });
+  await h.p.act("[data-usage-refresh]");
+  check("前提：舊的重讀扣住，新查詢已畫好", h.reads.held.length === 1 && h.text().includes("即時結果"));
+  if (fail) h.reads.held[0].fail("過期錯誤");
+  else h.reads.held[0].ok();
+  await tick();
+  check("舊重讀的成功或錯誤都不能蓋掉新查詢", h.text().includes("即時結果"), h.text());
+}
+
+{
+  const h = await openHeldUsage();
+  h.p.setUsage({ ...USAGE_OFF, enabled: true });
+  await h.p.emit("usage-status-changed");
+  h.boards.hold = true;
+  await h.p.act("[data-usage-refresh]");
+  h.reactionBox.checked = true;
+  await h.p.act("[data-usage-reaction]", {event:"change"});
+  const before = h.readCount();
+  h.boards.held[0].ok();
+  await tick();
+  h.held[0].ok();
+  await tick();
+  check("被存檔作廢的重新查詢不引起多餘補讀", h.readCount() === before && h.reactionBox.checked);
 }
 
 {
@@ -4719,8 +4718,8 @@ console.log("㊲ᵇ Usage 只有他剛才那一下的回答才說「這次」；
   const saved = await p.act("[data-usage-reaction]", { event: "change" });
   const answerText = p.node("[data-usage-state]").textContent;
   check(
-    "存檔的回答是 cache：說這次沒有送出 GET，也帶查到時間",
-    saved === true && answerText.includes("這次沒有送出 GET") && answerText.includes(stamp),
+    "連續存檔沿用快取：只說上次查到時間",
+    saved === true && answerText.includes("上次查到") && answerText.includes(stamp),
     { saved, answerText },
   );
   // 背景查詢之後送來的畫面：比卡上新，所以重讀。
@@ -4734,7 +4733,7 @@ console.log("㊲ᵇ Usage 只有他剛才那一下的回答才說「這次」；
     readText.includes(stamp) && !readText.includes("這次"),
     readText,
   );
-  check("存檔的回答和補讀不是同一句", answerText !== readText, { answerText, readText });
+  check("存檔與補讀指向同一份快取", answerText === readText, { answerText, readText });
 }
 
 console.log("㊲ᶜ 被全停作廢的那一趟晚回來：不畫回運作中，重新查詢也不會又能按");
@@ -4867,7 +4866,7 @@ console.log("㊲ᵈ 他那一下自己的回聲不重讀：回答那一句留在
     const text = p.node("[data-usage-state]").textContent;
     check(
       `存檔、${order}：回答那一句留著，沒有另外重讀`,
-      text.includes("這次沒有送出 GET") && reads(p) === before,
+      text.includes("上次查到") && reads(p) === before,
       { text, reads: reads(p) - before },
     );
   }
@@ -5058,8 +5057,8 @@ console.log("㊲ᵍ 全停一發出，重新查詢鈕當場停用；解除全停
   p.setUsage(stopped);
   await p.emit("master-stop-changed", "stopping");
   check(
-    "存檔途中全停：卡上還沒重讀，重新查詢已經按不下去",
-    button(p).disabled === true && !state(p).includes("全停中"),
+    "存檔途中全停：立刻更新文字和按鈕",
+    button(p).disabled === true && state(p).includes("全停中") && p.node("[data-usage-reaction]").checked,
     { disabled: button(p).disabled, text: state(p) },
   );
   finish();
@@ -5071,17 +5070,17 @@ console.log("㊲ᵍ 全停一發出，重新查詢鈕當場停用；解除全停
     state(p),
   );
 
-  // 全停中送來一份沒停的舊畫面：卡上照畫，鈕照系統匣的狀態停用，下一次狀態再重讀。
+  // 全停中送來一份沒停的舊畫面：不能蓋掉全停。
   p.setUsage(live);
   await p.emit("usage-status-changed", { ...live, generation: 7 });
   check(
-    "全停中畫上一份沒停的舊畫面：重新查詢還是按不下去",
-    !state(p).includes("全停中") && button(p).disabled === true,
+    "全停中送來舊畫面：文字與按鈕維持全停",
+    state(p).includes("全停中") && button(p).disabled === true,
     { disabled: button(p).disabled, text: state(p) },
   );
   p.setUsage(stopped);
   await p.emit("master-stop-changed", "stopped");
-  check("下一次全停狀態送到：重讀，畫回全停中", state(p).includes("全停中"), state(p));
+  check("下一次全停狀態送到：仍在全停中", state(p).includes("全停中"), state(p));
 
   // 解除全停：卡上還是全停中，重讀扣著的時候鈕不恢復；重讀畫出沒停才恢復。
   holdReads = true;
@@ -5200,6 +5199,25 @@ console.log("㊲ⁱ 沒存好那句和讀不出設定那句在卡上時，全停
       text,
     );
   }
+}
+
+{
+  const p = await open({ onUsageSet: () => Promise.reject(new Error("寫不進去")) });
+  const saved = { ...USAGE_OFF, enabled: true, generation: 4 };
+  p.setUsage(saved);
+  await p.emit("usage-status-changed", { ...saved });
+  p.node("[data-usage-reaction]").checked = true;
+  await p.act("[data-usage-reaction]", { event: "change" });
+  const status = () => p.node("[data-usage-state]").textContent;
+  check("前提：存檔沒有寫進去", status().includes("沒有存好"), status());
+  const before = calls(p, "usage_status_read").length;
+  await p.emit("usage-status-changed", { ...saved, generation: 3 });
+  check("舊事件不抹掉存檔錯誤", status().includes("沒有存好") &&
+    calls(p, "usage_status_read").length === before);
+  await p.emit("usage-status-changed", { ...saved });
+  check("相同畫面事件仍可重讀目前設定，成功後清掉舊錯誤",
+    !status().includes("沒有存好") && !p.node("[data-usage-reaction]").checked &&
+    calls(p, "usage_status_read").length === before + 1, status());
 }
 
 console.log("㉝ Usage 設定讀不出來和看板狀態檔讀不出來不是同一句");

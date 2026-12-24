@@ -1261,45 +1261,67 @@ fn recording_state(app: tauri::AppHandle, shell: tauri::State<'_, Shell>) -> Str
 /// 所以刷新得由這一端自己排（見 `main` 裡那條 [`TRAY_REFRESH`]），不是搭畫面
 /// 的便車——搭便車的東西會在那個人走掉的時候一起停。
 fn refresh_tray(app: &tauri::AppHandle) {
-    let Some(shell) = app.try_state::<Shell>() else {
-        return;
-    };
-    let (presence, paused) = match &shell.data_dir {
-        Some(dir) => (
-            // `is_occupied` 不是 `is_recording`：這兩行字問的是「按下去會發生
-            // 什麼」。理由在 [`recording_state`] 上面。
-            sister_core::heartbeat::presence(dir, sister_core::now_ms()),
-            sister_core::pause::is_paused(dir),
-        ),
-        // 問不出資料目錄的時候，和 `recording_state` / `pause_state` 倒向同一邊：
-        // 不確定就往「她做得比較少」那邊講。
-        None => (sister_core::heartbeat::Presence::NeverStarted, true),
-    };
-    set_record_labels(app, presence);
-    if let Some(item) = app.try_state::<PauseItem>() {
-        let _ = item.0.set_text(pause_label(paused));
+    if let Some(request) = app.try_state::<TrayRefresh>() {
+        // 只需保留一次待處理的重讀。正在讀取時新來的要求會在下一輪處理。
+        let _ = request.0.try_send(());
     }
-    let (stop, resume) = shell
-        .data_dir
-        .as_ref()
-        .map(|dir| sister_hands::kill_switch::tray_hands_labels(dir))
-        .unwrap_or_else(sister_hands::kill_switch::tray_hands_unknown_labels);
-    if let Some(item) = app.try_state::<HandsStopItem>() {
-        let _ = item.0.set_text(stop);
-    }
-    if let Some(item) = app.try_state::<HandsResumeItem>() {
-        let _ = item.0.set_text(resume);
-    }
-    let phase = master_stop_phase(shell.data_dir.as_deref());
-    let (stop, resume) = master_stop_labels(phase);
-    if let Some(item) = app.try_state::<MasterStopItem>() {
-        let _ = item.0.set_text(stop);
-    }
-    if let Some(item) = app.try_state::<MasterResumeItem>() {
-        let _ = item.0.set_text(resume);
-    }
-    if let Some(phase) = phase {
-        let _ = app.emit(MASTER_STOP_CHANGED_EVENT, phase);
+}
+
+struct TrayRefresh(std::sync::mpsc::SyncSender<()>);
+
+fn tray_worker(app: tauri::AppHandle, requests: std::sync::mpsc::Receiver<()>) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let shell = app.state::<Shell>();
+    while !matches!(
+        requests.recv_timeout(TRAY_REFRESH),
+        Err(RecvTimeoutError::Disconnected)
+    ) {
+        let (presence, paused) = match &shell.data_dir {
+            Some(dir) => (
+                // `is_occupied` 不是 `is_recording`：這兩行字問的是「按下去會發生
+                // 什麼」。理由在 [`recording_state`] 上面。
+                sister_core::heartbeat::presence(dir, sister_core::now_ms()),
+                sister_core::pause::is_paused(dir),
+            ),
+            // 問不出資料目錄的時候，和 `recording_state` / `pause_state` 倒向同一邊：
+            // 不確定就往「她做得比較少」那邊講。
+            None => (sister_core::heartbeat::Presence::NeverStarted, true),
+        };
+        let (stop, resume) = shell
+            .data_dir
+            .as_ref()
+            .map(|dir| sister_hands::kill_switch::tray_hands_labels(dir))
+            .unwrap_or_else(sister_hands::kill_switch::tray_hands_unknown_labels);
+        let phase = master_stop_phase(shell.data_dir.as_deref());
+        let on_main = app.clone();
+        if app
+            .run_on_main_thread(move || {
+                let app = &on_main;
+                set_record_labels(app, presence);
+                if let Some(item) = app.try_state::<PauseItem>() {
+                    let _ = item.0.set_text(pause_label(paused));
+                }
+                if let Some(item) = app.try_state::<HandsStopItem>() {
+                    let _ = item.0.set_text(stop);
+                }
+                if let Some(item) = app.try_state::<HandsResumeItem>() {
+                    let _ = item.0.set_text(resume);
+                }
+                let (stop, resume) = master_stop_labels(phase);
+                if let Some(item) = app.try_state::<MasterStopItem>() {
+                    let _ = item.0.set_text(stop);
+                }
+                if let Some(item) = app.try_state::<MasterResumeItem>() {
+                    let _ = item.0.set_text(resume);
+                }
+                if let Some(phase) = phase {
+                    let _ = app.emit(MASTER_STOP_CHANGED_EVENT, phase);
+                }
+            })
+            .is_err()
+        {
+            break;
+        }
     }
 }
 
@@ -6386,7 +6408,7 @@ fn cli_status_outbound(shell: tauri::State<'_, Shell>) -> Result<u32, String> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn usage_status_read(shell: tauri::State<'_, Shell>) -> usage_status::UsageStatusView {
     usage_status::read_view(
         &shell.usage,
@@ -8205,6 +8227,17 @@ fn enter_product_lifecycle(
     std::process::exit(73);
 }
 
+// Linux flock 綁在資料目錄的開啟描述符。程式結束（含崩潰）由核心釋放，
+// 不會留下要手動清除的 PID 檔。第二個行程不能先改 log 或註冊熱鍵。
+#[cfg(target_os = "linux")]
+fn lock_desktop(dir: Option<&Path>) -> std::io::Result<std::fs::File> {
+    let dir = dir.ok_or_else(|| std::io::Error::other("找不到資料目錄"))?;
+    std::fs::create_dir_all(dir)?;
+    let handle = std::fs::File::open(dir)?;
+    fs4::FileExt::try_lock(&handle)?;
+    Ok(handle)
+}
+
 fn main() {
     #[cfg(all(target_os = "macos", feature = "macos-ci-spike"))]
     match macos_ci::requested_directory() {
@@ -8233,6 +8266,18 @@ fn main() {
     let _product_lifecycle_guard = enter_product_lifecycle(launch_intent);
 
     let data_dir = sister_core::config::Config::default_data_dir();
+    #[cfg(target_os = "linux")]
+    let _instance = match lock_desktop(data_dir.as_deref()) {
+        Ok(handle) => handle,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            eprintln!("AI-Sister 已在執行，請從系統匣開啟。");
+            return;
+        }
+        Err(e) => {
+            eprintln!("無法鎖定 AI-Sister 資料目錄，未啟動桌面程式：{e}");
+            std::process::exit(1);
+        }
+    };
     let state_path = data_dir
         .clone()
         .unwrap_or_else(std::env::temp_dir)
@@ -8857,26 +8902,13 @@ fn main() {
                 })
                 .build(app)?;
 
-            // ---- 系統匣的字自己刷 ----
-            //
-            // 理由寫在 `refresh_tray`：那三行字以前是搭畫面輪詢的便車更新的，
-            // 而畫面收進系統匣就不問了——正好是系統匣變成唯一介面的那一刻。
+            // 定時與按鍵更新共用單一讀取執行緒，按讀取順序送回主迴圈。
             let ticker = app.handle().clone();
-            std::thread::spawn(move || {
-                loop {
-                    std::thread::sleep(TRAY_REFRESH);
-                    // 選單是 UI，回主執行緒去動。這一步失敗只有一個原因：事件
-                    // 迴圈已經走了。那就跟著收工，不要留一條對著死掉的 app
-                    // handle 每 5 秒喊一次的執行緒。
-                    let on_main = ticker.clone();
-                    if ticker
-                        .run_on_main_thread(move || refresh_tray(&on_main))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
+            let (request, requests) = std::sync::mpsc::sync_channel(1);
+            app.manage(TrayRefresh(request));
+            std::thread::Builder::new()
+                .name("tray-refresh".into())
+                .spawn(move || tray_worker(ticker, requests))?;
 
             // ---- 關閉 = 收起來，不是結束 ----
             let handle = app.handle().clone();

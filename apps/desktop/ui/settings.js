@@ -1952,6 +1952,8 @@ let usageStatus = null;
 let usageGenerationShown = -1;
 // 系統匣最後送來的全停狀態；還沒收到是 null。
 let usageStopPhase = null;
+// 同一個原生世代內也可能有多次讀取。較新的查詢或讀取一送出，舊重讀就不能重畫。
+let usageReadSequence = 0;
 
 function formatUtcStamp(ms) {
   if (typeof ms !== "number" || !Number.isFinite(ms)) return "";
@@ -1987,7 +1989,7 @@ function hasPreviousBoard(raw) {
   );
 }
 
-// `answersQuery`：這份畫面是他剛才那一下（存檔或重新查詢）的回答，「這次」才有對象。
+// 只有手動重新查詢的回答才說「這次」。連續存檔可能共用前一筆剛查到的結果。
 // 開頁、事件和補讀只是讀回存著的看板，那一份可能剛被存檔或背景查詢查過。
 function paintUsage(raw, actionError = "", { answersQuery = false } = {}) {
   if (!el.usageState) return;
@@ -1996,6 +1998,10 @@ function paintUsage(raw, actionError = "", { answersQuery = false } = {}) {
   if (Number.isSafeInteger(raw?.generation)) {
     if (raw.generation < usageGenerationShown) return;
     usageGenerationShown = raw.generation;
+  }
+  // 其他行程發出的全停不會改變本行程的世代。以最近一次全停通知為下限。
+  if (usageStopPhase !== null && usageStopPhase !== "clear" && !raw?.stopped) {
+    raw = { ...raw, stopped: true };
   }
   usageStatus = raw;
   if (el.usageEndpoint) {
@@ -2152,6 +2158,7 @@ function paintUsageRefresh() {
     usageStatus?.enabled !== true ||
     usageStatus?.stopped === true ||
     (usageStopPhase !== null && usageStopPhase !== "clear") ||
+    usageSavesUnsettled > 0 ||
     usageQueriesUnsettled > 0;
 }
 
@@ -2213,7 +2220,7 @@ function settleUsageReads() {
   const echo = usageEchoOwed;
   usageReadOwed = false;
   usageEchoOwed = null;
-  if (owed || (echo !== null && !sameUsageView(echo, usageStatus))) {
+  if (owed || (echo !== null && echo.generation >= usageGenerationShown && !sameUsageView(echo, usageStatus))) {
     void refreshUsage(usageSaveFailure);
   }
 }
@@ -2226,14 +2233,17 @@ async function refreshUsage(actionError = "") {
     return null;
   }
   const mark = usageReadMark();
+  const sequence = ++usageReadSequence;
   try {
     const raw = await invoke("usage_status_read");
-    if (!usageReadMayPaint(mark)) return null;
+    // 比卡片更新一代的全停仍然有效，即使這次讀取早於手動查詢。
+    const newerStop = raw?.stopped && raw.generation > usageGenerationShown;
+    if ((!newerStop && sequence !== usageReadSequence) || !usageReadMayPaint(mark)) return null;
     usageSaveFailure = actionError;
     paintUsage(raw, actionError);
     return raw;
   } catch (err) {
-    if (!usageReadMayPaint(mark)) return null;
+    if (sequence !== usageReadSequence || !usageReadMayPaint(mark)) return null;
     const readFailure = `問不到用量狀態：${String(err?.message ?? err)}`;
     usageSaveFailure = actionError;
     paintUsage(null, actionError ? `${actionError}\n${readFailure}` : readFailure);
@@ -2245,6 +2255,7 @@ async function setUsageConfig(event) {
   if (!isTrustedUserAction(event) || invoke === null) return;
   const revision = ++usageRevision;
   usageSavesUnsettled++;
+  paintUsageRefresh();
   // 上一句沒存好留在卡上，等這一筆回來再換；之後只看這一筆的結果。
   usageSaveFailure = "";
   const request = {
@@ -2260,7 +2271,7 @@ async function setUsageConfig(event) {
       usageAnswered = revision;
       usageSaveFailure = "";
       try {
-        paintUsage(raw, "", { answersQuery: true });
+        paintUsage(raw);
       } catch {
         // 設定已經存好。重畫失敗不改口成沒有存好。
         // 畫面會停在重畫寫到一半的樣子——這裡修不了那件事（painter 是同步的，
@@ -2282,6 +2293,7 @@ async function setUsageConfig(event) {
     }
   } finally {
     usageSavesUnsettled--;
+    paintUsageRefresh();
     settleUsageReads();
   }
 }
@@ -2290,17 +2302,20 @@ async function refreshUsageBoard(event) {
   if (!isTrustedUserAction(event) || invoke === null) return;
   // 一次只跑一趟。兩趟交錯的話，先按的那一下可能拿到後按那一下剛查完的冷卻快取，回來
   // 把「這是即時結果」換成「這次沒有送出 GET」。
-  if (usageQueriesUnsettled > 0) return;
+  if (usageQueriesUnsettled > 0 || usageSavesUnsettled > 0 || el.usageRefresh?.disabled) return;
+  usageReadSequence++;
   const mark = usageReadMark();
   usageQueriesUnsettled++;
   paintUsageRefresh();
   try {
     const raw = await invoke("usage_public_status_refresh");
-    if (!usageReadMayPaint(mark)) return;
+    // 已被新存檔作廢的查詢不欠補讀，成功存檔自己的回答才是最新的一份。
+    if (mark.revision !== usageRevision) return;
     usageSaveFailure = "";
     paintUsage(raw, "", { answersQuery: true });
   } catch (err) {
-    if (!usageReadMayPaint(mark)) return;
+    // 已被新存檔作廢的查詢不欠補讀，成功存檔自己的回答才是最新的一份。
+    if (mark.revision !== usageRevision) return;
     usageSaveFailure = "";
     paintUsage(usageStatus, `公開看板沒有查到：${String(err?.message ?? err)}`);
   } finally {
@@ -3372,6 +3387,7 @@ globalThis.__TAURI__?.event
   ?.listen?.("usage-status-changed", (event) => {
     // 不叫 `view`：check-combo-is-readable.py 把 settings.js 裡的 `view` 留給熱鍵那一份。
     const arrived = event?.payload ?? null;
+    if (arrived?.generation < usageGenerationShown) return;
     // 存檔途中原生端也會送這個事件；這時讀回來的可能比他的選擇舊。重新查詢途中送的
     // 多半是那一趟自己的結果，回答隨後就到。都等回來再決定要不要補讀。
     if (usageSavesUnsettled > 0 || usageQueriesUnsettled > 0) {
@@ -3380,7 +3396,7 @@ globalThis.__TAURI__?.event
       return;
     }
     // 卡上已經是這一份：他剛才那一下自己的回聲，比回答晚到。
-    if (sameUsageView(arrived, usageStatus)) return;
+    if (sameUsageView(arrived, usageStatus) && !usageSaveFailure) return;
     void refreshUsage();
   })
   ?.catch?.(() => {});
@@ -3392,11 +3408,21 @@ globalThis.__TAURI__?.event
   ?.listen?.("master-stop-changed", (event) => {
     const phase = event?.payload;
     if (!MASTER_STOP_PHASES.has(phase)) return;
+    const wasStopped = usageStopPhase !== null && usageStopPhase !== "clear";
     usageStopPhase = phase;
     // 全停一發出，重新查詢鈕當場停用，不等重讀；解除全停等重讀畫出沒停才恢復。
     paintUsageRefresh();
-    if (usageStatus === null) return;
-    if ((phase !== "clear") === (usageStatus.stopped === true)) return;
+    if (phase !== "clear" && !usageStatus?.stopped) {
+      // 不動存檔途中的控制項，先更新文字。解除時等原生重讀再開放按鈕。
+      usageStatus = { ...usageStatus, stopped: true };
+      if (el.usageState) {
+        el.usageState.classList.remove("ok");
+        el.usageState.textContent = (usageSaveFailure ? usageSaveFailure + "\n" : "") +
+          "全停中，公開看板不會連線。";
+      }
+    } else if (phase !== "clear" || (!wasStopped && !usageStatus?.stopped)) {
+      return;
+    }
     if (usageSavesUnsettled > 0 || usageQueriesUnsettled > 0) {
       usageReadOwed = true;
       return;

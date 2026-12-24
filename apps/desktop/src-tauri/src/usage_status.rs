@@ -101,17 +101,31 @@ pub fn save_in_order(
     Ok(Saved::Written(discard_in_flight(runtime)))
 }
 
+// 測試在呼叫端執行緒觀察真正的鎖競爭；未被排程不算已經在等鎖。
+#[cfg(test)]
+thread_local! {
+    static ON_CONTENTION: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
+}
+
+fn ordered_lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    #[cfg(test)]
+    if let Some(observer) = ON_CONTENTION.take() {
+        assert!(matches!(
+            lock.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        observer.send(()).expect("lock observer");
+    }
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// 等進行中那一趟查詢的連線結束才回來。設定頁存檔在回答之前走這一支。
 ///
 /// 呼叫之前要先讓那一趟作廢（[`discard_in_flight`]）。反過來的話，連線結束的那一刻
 /// 世代還沒前進，那一趟的結果會被當成有效的存下來。
 pub fn wait_for_transport(runtime: &Runtime) {
-    drop(
-        runtime
-            .transition
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
+    drop(ordered_lock(&runtime.transition));
 }
 
 /// 系統匣按下全停的那一刻：只讓世代前進。不拿任何鎖，主執行緒什麼都不等。
@@ -131,10 +145,7 @@ pub fn void_now(runtime: &Runtime) {
 /// 世代前進，所以這支一回來，舊的那一趟就不會再存檔、不會再畫、角色也不會再說。回傳
 /// 前進之後的世代：作廢的一方拿它交現在的樣子。
 pub fn discard_in_flight(runtime: &Runtime) -> u64 {
-    let _commit = runtime
-        .commit
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _commit = ordered_lock(&runtime.commit);
     crate::advance_generation(&runtime.generation, next_generation);
     runtime.generation.load(Ordering::Acquire)
 }
@@ -431,10 +442,7 @@ fn start_after_saves<T>(
     expected_generation: u64,
     start: impl FnOnce() -> T,
 ) -> Option<T> {
-    let _saving = runtime
-        .saving
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _saving = ordered_lock(&runtime.saving);
     if runtime.generation.load(Ordering::Acquire) != expected_generation {
         return None;
     }
@@ -642,47 +650,6 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
-    /// 連線還在跑的那段時間裡看到了什麼。
-    struct Seen {
-        /// 世代有沒有在連線結束之前就前進。
-        invalidated: bool,
-        /// 呼叫有沒有在連線結束之前回來。
-        returned_early: bool,
-        /// 連線結束之後呼叫有沒有回來。
-        returned: bool,
-    }
-
-    /// 握著 `transition` 代表一次查詢的連線還沒結束。先等到世代真的前進，才開始算
-    /// `patience`：這樣「還沒回來」不會只是因為那條執行緒還沒排到。
-    fn while_a_transport_is_running(call: fn(&Runtime), patience: Duration) -> Seen {
-        let runtime = Arc::new(Runtime::new());
-        let transport = runtime.transition.lock().expect("transport fence");
-        let (done, waited) = mpsc::channel();
-        let caller = Arc::clone(&runtime);
-        let worker = std::thread::spawn(move || {
-            call(&caller);
-            let _ = done.send(());
-        });
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while runtime.generation.load(Ordering::Acquire) == 0
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let invalidated = runtime.generation.load(Ordering::Acquire) == 1;
-        let returned_early = waited.recv_timeout(patience).is_ok();
-        drop(transport);
-        let returned = returned_early || waited.recv_timeout(Duration::from_secs(10)).is_ok();
-        if returned {
-            worker.join().expect("caller thread");
-        }
-        Seen {
-            invalidated,
-            returned_early,
-            returned,
-        }
-    }
-
     /// 系統匣按下的那一下（[`void_now`]）和全停寫下之後那一次作廢都不等連線。
     #[test]
     fn voiding_for_a_stop_does_not_wait_for_a_transport() {
@@ -694,9 +661,18 @@ mod tests {
             }),
         ];
         for (name, call) in calls {
-            let seen = while_a_transport_is_running(call, Duration::from_secs(10));
-            assert!(seen.invalidated, "{name}");
-            assert!(seen.returned_early, "連線還沒結束時，{name} 沒有回來");
+            let runtime = Arc::new(Runtime::new());
+            let transport = runtime.transition.lock().unwrap();
+            let caller = Arc::clone(&runtime);
+            let (done, waited) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                call(&caller);
+                done.send(generation(&caller)).unwrap();
+            });
+            let seen = waited.recv_timeout(Duration::from_secs(10));
+            drop(transport);
+            worker.join().unwrap();
+            assert_eq!(seen, Ok(1), "{name} 必須在連線結束前作廢並回來");
         }
     }
 
@@ -729,16 +705,21 @@ mod tests {
     /// 設定頁存檔做的兩步：先作廢，再等連線。
     #[test]
     fn a_settings_save_invalidates_at_once_and_still_waits_for_the_transport() {
-        let seen = while_a_transport_is_running(
-            |runtime| {
-                discard_in_flight(runtime);
-                wait_for_transport(runtime);
-            },
-            Duration::from_millis(300),
-        );
-        assert!(seen.invalidated, "連線還在跑，設定頁的存檔沒有先讓它作廢");
-        assert!(!seen.returned_early, "連線還沒結束，設定頁的存檔就往下走了");
-        assert!(seen.returned, "連線結束之後，設定頁的存檔沒有回來");
+        let runtime = Arc::new(Runtime::new());
+        let transport = runtime.transition.lock().unwrap();
+        let caller = Arc::clone(&runtime);
+        let (waiting, observed) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            discard_in_flight(&caller);
+            ON_CONTENTION.set(Some(waiting));
+            wait_for_transport(&caller);
+        });
+        observed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("存檔必須等連線");
+        assert_eq!(generation(&runtime), 1, "等連線前就要作廢");
+        drop(transport);
+        worker.join().unwrap();
     }
 
     /// 設定頁送來的編號長這樣；正式路徑也是從這幾個欄位解出來的。
@@ -859,27 +840,18 @@ mod tests {
             .expect("前提：存檔正在寫");
         // 寫之前那一次作廢之後才抄下的世代。
         let between = generation(&runtime);
-        let (started, answered) = mpsc::channel();
-        let ready = Arc::new(std::sync::Barrier::new(2));
+        let (waiting, observed) = mpsc::channel();
         let querying = Arc::clone(&runtime);
-        let entering = Arc::clone(&ready);
         let query = std::thread::spawn(move || {
-            entering.wait();
-            let _ = started.send(start_after_saves(&querying, between, || ()).is_some());
+            ON_CONTENTION.set(Some(waiting));
+            start_after_saves(&querying, between, || ())
         });
-        ready.wait();
-        let answered_during_write = answered.recv_timeout(Duration::from_millis(300)).ok();
+        observed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("查詢必須等存檔");
         finish.send(()).expect("save thread is waiting");
         let saved = save.join().expect("save thread");
-        let answered_after =
-            answered_during_write.or_else(|| answered.recv_timeout(Duration::from_secs(10)).ok());
-        query.join().expect("query thread");
-        assert_eq!(answered_during_write, None, "存檔還在寫，查詢就開始了");
-        assert_eq!(
-            answered_after,
-            Some(false),
-            "存檔寫完又作廢之後，查詢還是拿兩次作廢中間的世代開始了"
-        );
+        assert_eq!(query.join().unwrap(), None, "世代已經過期，查詢不該開始");
         assert_eq!(saved, Ok(Saved::Written(generation(&runtime))));
         assert!(between < generation(&runtime), "前提：存檔寫完又作廢了一次");
     }
@@ -1067,28 +1039,18 @@ mod tests {
         let committed = fetched_with_a_new_reset(&runtime, &dir)
             .commit(&runtime, false, 0)
             .expect("世代沒變，結果應該算數");
-        let (done, waited) = mpsc::channel();
+        let (waiting, observed) = mpsc::channel();
         let discarding = Arc::clone(&runtime);
-        // 作廢那條執行緒真的開始跑了才算時間：不然「還沒回來、世代沒動」可能只是它還沒
-        // 排到，先讓世代前進、後拿鎖的寫法也會通過。
-        let started = Arc::new(std::sync::Barrier::new(2));
-        let starting = Arc::clone(&started);
         let worker = std::thread::spawn(move || {
-            starting.wait();
+            ON_CONTENTION.set(Some(waiting));
             discard_in_flight(&discarding);
-            let _ = done.send(());
         });
-        started.wait();
-        let returned_early = waited.recv_timeout(Duration::from_millis(300)).is_ok();
-        let generation_while_handing_over = generation(&runtime);
+        observed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("作廢必須等交付");
+        assert_eq!(generation(&runtime), 0, "結果還在交，世代就前進了");
         drop(committed);
-        let returned = returned_early || waited.recv_timeout(Duration::from_secs(10)).is_ok();
-        if returned {
-            worker.join().expect("discarding thread");
-        }
-        assert!(!returned_early, "結果還在交，作廢就回來了");
-        assert_eq!(generation_while_handing_over, 0, "結果還在交，世代就前進了");
-        assert!(returned, "交完之後，作廢沒有回來");
+        worker.join().unwrap();
         assert_eq!(generation(&runtime), 1);
     }
 
@@ -1120,24 +1082,24 @@ mod tests {
         let committed = fetched_with_a_new_reset(&runtime, &dir)
             .commit(&runtime, false, 0)
             .expect("世代沒變，結果應該算數");
-        let (pending, published) = mpsc::channel();
-        let stopping = {
-            let dir = dir.clone();
-            std::thread::spawn(move || {
-                sister_hands::master_stop::engage_with_pending_observer(&dir, 1, move || {
-                    let _ = pending.send(());
-                })
-            })
-        };
-        let requested_while_handing_over =
-            published.recv_timeout(Duration::from_millis(300)).is_ok();
+        // engage 必須拿到 turnstile 的獨佔鎖才可寫 pending。用另一個 handle
+        // 直接測該鎖，排除 stop thread 根本沒有被排程造成的假綠。
+        let turnstile = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(sister_hands::master_stop::TURNSTILE_LOCK))
+            .unwrap();
+        assert!(matches!(
+            fs4::FileExt::try_lock(&turnstile),
+            Err(fs4::TryLockError::WouldBlock)
+        ));
         drop(committed);
-        let requested =
-            requested_while_handing_over || published.recv_timeout(Duration::from_secs(10)).is_ok();
-        let finished = stopping.join().expect("stop thread");
-        assert!(!requested_while_handing_over, "結果還在交，全停就發出了");
+        fs4::FileExt::try_lock(&turnstile).expect("交付後必須放手");
+        drop(turnstile);
+        let mut requested = false;
+        sister_hands::master_stop::engage_with_pending_observer(&dir, 1, || requested = true)
+            .expect("交完之後，全停走完");
         assert!(requested, "交完之後，全停沒有發出");
-        finished.expect("交完之後，全停走完");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

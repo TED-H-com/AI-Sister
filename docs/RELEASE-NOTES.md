@@ -88,6 +88,36 @@ alpha.107 的 Windows login mode 是窄例外：它不在登入背景啟動時�
 最有價值的回報是：**「這條規則在我的機器上沒有生效。」**
 
 
+## v0.1.0-alpha.174
+
+**Linux X11 同一份資料只開一個桌面程式。設定頁的公開看板會保留最近一次查詢結果，收到全停通知時立即停用重新查詢。**
+
+### 桌面與用量
+
+- Linux 第二次啟動會離開，原本的桌面程式繼續執行。結束後可以重開，毋須刪除鎖檔。
+- 系統匣定時讀取狀態、設定頁掃描本機用量都移到背景執行。系統匣只在主執行緒更新選單。
+- 儲存用量設定時暫停「重新查詢看板」。連續存檔沿用快取時顯示查到的時間。
+  較早的讀取或錯誤不會蓋掉較新的手動查詢，其他行程發出全停後，舊回覆也不能把卡片改回運作中。
+- Windows 安裝包未簽署。Linux 為 Ubuntu 24.04 X11 開發者預覽版。
+
+### 操作示範與量測
+
+[三分鐘示範](https://ted-h-com.github.io/AI-Sister/#demo)用合成帳單查電話和金額、核對出處，
+也展示排除規則如何影響搜尋。這台 Linux 開發機用本版 CLI 重播後查「金額」一次為 2.4 ms。
+另以 release build 查詢 45 天合成語料（311 萬行），五次取最快，搜尋「客服」0.7 ms、
+「客服專線」0.9 ms，均不含模型回答時間。
+[歷史配對測試](https://github.com/TED-H-com/AI-Sister/blob/v0.1.0-alpha.174/docs/DEVELOPER_USAGE.md#scan-timing)
+中，四份合成 JSONL 的掃描中位數從 alpha.171 的 22.286 ms 降至 254eb999 的 16.037 ms。
+這次移到背景執行，沒有重算那次的改善幅度。
+
+### English
+
+One Linux desktop instance per data directory. Tray reads and local session scans run in the background.
+The board disables refresh during saves and keeps stale responses from replacing a newer result or stop notice.
+[Try the interactive demo](https://ted-h-com.github.io/AI-Sister/en/#demo) and review the
+[privacy statement](https://ted-h-com.github.io/AI-Sister/en/#privacy).
+Windows builds are unsigned prereleases. The Linux package targets X11.
+
 ## v0.1.0-alpha.173
 
 **系統匣全停之後，公開看板不會再被晚到的舊結果畫回去、也不會說出重置；開著的設定頁會跟著別處的改變更新；「CLI 登入與用量」開著時不會每 5 秒被清成「查詢已停止」。**

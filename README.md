@@ -14,7 +14,12 @@
 
 **專案介紹頁：** https://ted-h-com.github.io/AI-Sister/ · 英文版 https://ted-h-com.github.io/AI-Sister/en/
 
-**Status: v0.1.0-alpha.173**
+**v0.1.0-alpha.174 · Windows 未簽署預發版 · Linux X11 開發者預覽版**
+
+[三分鐘互動示範](https://ted-h-com.github.io/AI-Sister/#demo) · [隱私宣言](https://ted-h-com.github.io/AI-Sister/#privacy) · [完整資料邊界](docs/PRIVACY.md)
+
+這版在 Linux 同一個資料目錄只開一個桌面程式。用量設定儲存時會暫停「重新查詢看板」，
+全停通知到達時立即更新文字和按鈕。系統匣讀取狀態和本機用量掃描移到背景執行。
 
 AI-Sister 已完成本機記錄、OCR、L0 到 L3 記憶、本機 RAG、逐句可點出處，以及 Claude Code、
 Codex、Gemini CLI、Grok CLI 四種大腦登入。四姊妹與 13 位閨密共 17 位；角色圖、
@@ -35,6 +40,17 @@ AI-Sister 在本機執行最多三條查詢，再把命中的文字與出處交�
 - Ubuntu 24.04 X11：`.deb`、原生 X11 擷取、AT-SPI 隱私脈絡、本機 Tesseract 與完整 S1。
 - macOS 14+：ScreenCaptureKit、Vision OCR、AX 隱私脈絡與 TCC 設定介面已接進 product build；
   公開下載在 Developer ID notarization 與原生 TCC/S1 驗收完成後加入 Release。
+
+### 效能實測
+
+| 項目 | 測試情境 | 結果 |
+|---|---|---:|
+| 本機用量掃描中位數 | Linux，4 份合成 JSONL，11 組配對測試 | 22.286 → 16.037 ms（減少 28.0%） |
+| 平均 CPU | Windows，1920 × 1080，寫程式 60 秒 | 44.0% |
+| 記憶體峰值 | 同一場 Windows 錄製 | 73.7 MB |
+
+掃描比較 [alpha.171 與 254eb999 的 11 組配對量測](docs/DEVELOPER_USAGE.md#scan-timing)。
+[Windows 數據](docs/WINDOWS-CHECKLIST.md)來自 alpha.46，主要成本是 OCR。這些是歷史基準，未量測 alpha.174 的 CPU 或記憶體改善。
 
 下載請到 [官方網站](https://ted-h-com.github.io/AI-Sister/) 或
 [Releases](https://github.com/TED-H-com/AI-Sister/releases)。
@@ -695,16 +711,16 @@ OCR 引擎讀不讀得出內建那張圖上的字、哪幾條隱私規則現在�
 CPU 分開照實列出；alpha.46 的 44.0% 是已接受的活躍寫程式基準，不再拿這個
 抓圖地板替它猜原因。
 
-查詢那一邊，在**一個半月份量**的資料庫上量的（3,110,400 行字，
-開發機、release build。CI 每次 push 也會重跑同一份 benchmark）：
+alpha.174 本機資料庫搜尋。Linux 開發機用 release build 重播 45 天合成語料
+（3,110,400 行字），每列取五次查詢的最快值，不含 OCR 和模型回答時間。
 
 | 你打了什麼 | 走哪條路 | 實測 |
 |---|---|---|
-| `客服專線`（三個字以上） | trigram 索引 | 0.1 ms |
-| `0800`（整個 token） | unicode61 索引 | 0.7 ms |
-| `客服`（兩個字的中文） | bigram 索引 | 0.1 ms |
-| 查不到的東西 | bigram 索引（確定沒有） | 0.1 ms |
-| `工`（一個字的中文） | **沒有索引，只能掃 30 天** | 0.1 ms |
+| `客服專線`（三個字以上） | trigram 索引 | 0.9 ms |
+| `0800`（整個 token） | unicode61 索引 | 8.5 ms |
+| `客服`（兩個字的中文） | bigram 索引 | 0.7 ms |
+| 查不到的東西 | bigram 索引（確定沒有） | 1.0 ms |
+| `工`（一個字的中文） | **沒有索引，只能掃 30 天** | 0.5 ms |
 
 第三、四列以前是 224 ms 和 96.7 ms，而且只找得回最近 30 天。那是一個真的
 缺口，不是還沒調校：trigram 比不了少於 3 個字，而 unicode61 把「客服專線」
@@ -720,9 +736,9 @@ CPU 分開照實列出；alpha.46 的 44.0% 是已接受的活躍寫程式基準
 30 天。`sister doctor` 會直接告訴你，你自己的資料庫裡有多少行中文已經進了
 索引。
 
-（順帶一提，同一份 benchmark 在 runner 上大約是開發機的 2.1 倍。所以上面那
-張表裡任何一個貼著門檻的數字，換一台機器就會翻面。這也是為什麼「掃描不會跟
-著資料長大」那件事是用行為測的，不是用碼錶測的。）
+~~~bash
+SISTER_BENCH_DAYS=45 cargo test -p sister-core --release --test search_latency -- --nocapture
+~~~
 
 第一張表的最後一條是目前最大的一筆。沒有人碰鍵盤滑鼠，畫面就多半沒變，那就
 連讀都不要讀（最多每 5 秒仍會睜眼一次，換視窗也會，不然影片和進度條會整段消失）。

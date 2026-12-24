@@ -1379,3 +1379,34 @@ footer {
     transition-duration: 0.01ms !important;
   }
 }
+
+.tour-link { color: var(--berry-dark); font-weight: 700; text-decoration: underline; text-underline-offset: 4px; }
+.tour { background: var(--cream); border: 1px solid var(--line); border-radius: var(--radius); padding: clamp(18px, 4vw, 52px); box-shadow: var(--shadow); }
+.tour header, .tour-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.tour header { justify-content: space-between; border-bottom: 1px solid var(--line); padding-bottom: 1rem; }
+.tour header span { font-size: .9rem; color: var(--ink-soft); }
+.tour article:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 5%; align-items: center; min-height: 350px; padding: 2rem 0; }
+.tour article b { color: var(--berry-dark); font-size: .82rem; letter-spacing: .1em; }
+.tour h3 { font-size: clamp(1.6rem, 3vw, 2.6rem); margin: .45em 0; line-height: 1.15; }
+.tour article p { color: var(--ink-soft); font-size: 1.1rem; margin: 0; }
+.tour-output { border-radius: 18px; color: var(--cream); background: var(--ink); padding: clamp(16px, 3vw, 32px); overflow-wrap: anywhere; min-height: 245px; }
+.tour-output code { color: var(--mint); font-size: .95rem; }
+.tour-output pre { white-space: pre-wrap; font: 1rem/1.8 monospace; margin: 1em 0 0; }
+.tour-controls button { min-width: 44px; min-height: 44px; border-radius: 25px; background: var(--paper); border: 1px solid var(--line); color: var(--ink); }
+.tour-controls button:disabled { opacity: .45; }
+.tour-controls button:first-child { min-width: 94px; background: var(--berry-dark); color: white; font-weight: bold; }
+.tour-controls input { flex: 1; min-width: 90px; accent-color: var(--berry-dark); }
+.tour-controls output { font-variant-numeric: tabular-nums; }
+@media (max-width: 740px) {
+  .tour article:not([hidden]) { grid-template-columns: minmax(0, 1fr); gap: 1rem; padding: 1.25rem 0; }
+  .tour article > div:first-child { min-height: 195px; }
+  .tour-output { min-height: 215px; }
+  .tour-output pre { font-size: .86rem; }
+  .tour-controls input { flex-basis: 100%; order: -1; }
+  .tour-controls { gap: 6px; }
+  .tour-controls output { margin-left: auto; font-size: .85rem; }
+}
+
+.privacy-statement { padding: 1.2rem 1.5rem; margin: 1.5rem 0; border: 1px solid currentColor; border-radius: 18px; }
+.privacy-statement summary { cursor: pointer; font-weight: 700; }
+.privacy-statement a { text-decoration: underline; text-underline-offset: 3px; }

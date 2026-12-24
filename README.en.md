@@ -15,7 +15,13 @@
 
 **Project page:** https://ted-h-com.github.io/AI-Sister/en/ · Traditional Chinese: https://ted-h-com.github.io/AI-Sister/
 
-**Status: v0.1.0-alpha.173**
+**v0.1.0-alpha.174 · Unsigned Windows prerelease · Linux X11 Developer Preview**
+
+[Three-minute interactive demo](https://ted-h-com.github.io/AI-Sister/en/#demo) · [Privacy statement](https://ted-h-com.github.io/AI-Sister/en/#privacy) · [Detailed data boundaries (Chinese)](docs/PRIVACY.md)
+
+On Linux, one desktop process can use a data directory at a time. Saving usage settings temporarily
+disables refresh. A stop notification updates the text and button together. Tray state reads and
+local session scans now run in the background.
 
 The app itself (interface, consent sheets, character voices) is in Traditional Chinese and Mandarin.
 This file is an English translation of [README.md](README.md). Where the app shows Chinese text, the
@@ -48,6 +54,18 @@ and resent automatically to the currently selected CLI once you have answered.
 - macOS 14+: ScreenCaptureKit, Vision OCR, AX privacy context, and the TCC settings UI are wired into
   the product build; a public download joins the Release after Developer ID notarization and native
   TCC/S1 acceptance are done.
+
+### Measured performance
+
+| Metric | Workload | Result |
+|---|---|---:|
+| Median local usage scan | Linux, 4 synthetic JSONL files, 11 paired runs | 22.286 → 16.037 ms (28.0% less time) |
+| Average CPU | Windows, 1920 × 1080, 60 seconds of coding | 44.0% |
+| Peak RAM | Same Windows recording | 73.7 MB |
+
+The scan compares [11 paired runs on alpha.171 and 254eb999](docs/DEVELOPER_USAGE.md#scan-timing).
+The [Windows measurements](docs/WINDOWS-CHECKLIST.md) are from alpha.46, with OCR accounting for most of the work.
+These historical baselines do not measure CPU or memory improvements in alpha.174.
 
 Download from the [project page](https://ted-h-com.github.io/AI-Sister/en/) or
 [Releases](https://github.com/TED-H-com/AI-Sister/releases).
@@ -861,16 +879,16 @@ end-of-recording summary lists capture time and whole-session CPU separately and
 44.0% is the accepted active-coding baseline, and this capture floor is no longer used to guess at
 its cause.
 
-On the query side, measured on a database holding **about a month and a half of data** (3,110,400
-lines of text, dev machine, release build; CI reruns the same benchmark on every push):
+Local database search in alpha.174, using 45 synthetic days (3,110,400 lines) on a Linux development
+machine. Each row reports the fastest of five release-build queries. This excludes OCR and model response time.
 
 | What you typed | Which path | Measured |
 |---|---|---|
-| `客服專線` ("support line", three or more characters) | trigram index | 0.1 ms |
-| `0800` (a whole token) | unicode61 index | 0.7 ms |
-| `客服` ("support", two Chinese characters) | bigram index | 0.1 ms |
-| Something that isn't there | bigram index (definitely absent) | 0.1 ms |
-| `工` (one Chinese character) | **no index, can only scan 30 days** | 0.1 ms |
+| `客服專線` ("support line", three or more characters) | trigram index | 0.9 ms |
+| `0800` (a whole token) | unicode61 index | 8.5 ms |
+| `客服` ("support", two Chinese characters) | bigram index | 0.7 ms |
+| Something that isn't there | bigram index (definitely absent) | 1.0 ms |
+| `工` (one Chinese character) | **no index, can only scan 30 days** | 0.5 ms |
 
 The third and fourth rows used to be 224 ms and 96.7 ms, and could only find the last 30 days. That was
 a real gap, not a lack of tuning: trigram can't match fewer than 3 characters, and unicode61 treats
@@ -887,9 +905,9 @@ One row remains: a **single-character** query produces no pairs, so it is still 
 sees 30 days. `sister doctor` tells you directly how many lines of Chinese in your own database are
 already indexed.
 
-(Incidentally, the same benchmark takes about 2.1 times as long on the runner as on the dev machine.
-So any number in the table above that sits close to a threshold would flip on a different machine.
-That is also why "the scan doesn't grow with the data" is tested by behavior, not with a stopwatch.)
+~~~bash
+SISTER_BENCH_DAYS=45 cargo test -p sister-core --release --test search_latency -- --nocapture
+~~~
 
 The last row of the first table is the biggest saving so far. If nobody touches the keyboard or mouse,
 the screen most likely hasn't changed, so don't even read it (she still opens her eyes at least every

@@ -53,7 +53,9 @@ jobs:
             scripts/tests/test_windows_signing_receipt.py
 
       - name: Website — current release link and exact persona set
-        run: python3 -m unittest scripts/tests/test_build_website.py
+        run: |
+          python3 -m unittest scripts/tests/test_build_website.py
+          node scripts/check-site-demo.mjs
 
       - name: Format
         run: cargo fmt --all -- --check
@@ -568,6 +570,10 @@ jobs:
           app_pid=$!
           sleep 5
           kill -0 "$app_pid"
+          # 同一個資料目錄再次啟動，必須在進入 WebView 之前退出。
+          timeout 10 "$AI_SISTER_LINUX_DESKTOP" 2>"$AI_SISTER_LINUX_SMOKE/second.stderr"
+          grep -F 'AI-Sister 已在執行' "$AI_SISTER_LINUX_SMOKE/second.stderr"
+          kill -0 "$app_pid"
           # 真的裝好的她開著：她畫在畫面上的每一扇視窗，產品要塗的範圍都整扇蓋住。
           # 名字配不到 cargo 也是 exit 0，所以另外要求「1 passed」。
           status=0
@@ -579,6 +585,14 @@ jobs:
           test "$status" -eq 0
           grep -Eq '^test result: ok\. 1 passed; 0 failed' "$AI_SISTER_LINUX_SMOKE/own-windows.log"
           kill -0 "$app_pid"
+          kill "$app_pid"
+          wait "$app_pid" || true
+          "$AI_SISTER_LINUX_DESKTOP" >"$AI_SISTER_LINUX_SMOKE/restart.log" 2>&1 &
+          app_pid=$!
+          sleep 5
+          kill -0 "$app_pid"
+          timeout 10 "$AI_SISTER_LINUX_DESKTOP" 2>"$AI_SISTER_LINUX_SMOKE/third.stderr"
+          grep -F 'AI-Sister 已在執行' "$AI_SISTER_LINUX_SMOKE/third.stderr"
           SH
 
       - name: Upload Linux X11 package
@@ -764,17 +778,8 @@ jobs:
   windows:
     name: Windows — test and build
     runs-on: windows-latest
-    # 這是一份**簽名**，見 `windows_ocr.rs` 的 `skip_without_chinese`：這台
-    # runner 裝不上 zh-TW OCR 語言包，所以「讀不出中文」在這裡是講好的缺席，
-    # 不是壞掉。沒簽名的機器——開發機、Ted 的 Windows——少了中文就會紅，因為
-    # 在那些機器上這確實是壞的。
-    #
-    # **簽在 job 上而不是某一步上**，因為那支測試有兩個入口（`cargo test
-    # --workspace` 和底下專門那一步），只簽一邊的話另一邊會紅。第一版就是這樣
-    # 紅的：兩個地方跑同一支測試，而我只在其中一個地方講了話。
-    #
-    # 有裝中文的時候這個變數不生效——`skip_without_chinese` 先看語言，是中文就
-    # 直接驗，不看簽名。它豁免的只有「缺席」這一件事。
+    # 安裝包測試使用 runner 原有的 OCR 語言。繁中另在同一提交的乾淨
+    # Windows runner 安裝並實跑，該工作不允許跳過。
     env:
       SISTER_OCR_ZH_ABSENT: "1"
     steps:
@@ -800,34 +805,6 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-
-      # 在原生 UIA／截圖與 workspace 測試之前嘗試安裝，讓同一輪所有 OCR 走相同語言。
-      # runner 預設只有英文 OCR，於是「中文會不會被逐字切開」這一題永遠停在
-      # 「跳過」——而那是這個產品的主要語言。裝上繁中語言包讓它真的被驗到。
-      #
-      # 只在打 tag 或手動觸發時跑：`Add-WindowsCapability` 要跟 Windows Update
-      # 要一份 FOD，實測會掛在那裡超過 20 分鐘（很可能被 runner 的網路擋掉）。
-      # 每次 push 都付這個代價不值得，發版的時候值得試一下。
-      # timeout + continue-on-error 是為了讓它最壞情況只是浪費幾分鐘，不會卡死。
-      #
-      # **但它到今天為止一次都沒成功過**（八分鐘的 timeout 每次都吃滿）。
-      # `continue-on-error` 會讓這一步在摘要上回報 success，所以這裡先講清楚：
-      # 這一步是「試試看」，不是「驗過了」。真的驗到中文沒有的話，下一步會掛一
-      # 個黃色 annotation 在 run 摘要上，而唯一問得到真實答案的地方是 Ted 那台
-      # 真的裝了中文的 Windows（docs/WINDOWS-CHECKLIST.md）。
-      - name: Install Traditional Chinese OCR language pack
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-        continue-on-error: true
-        timeout-minutes: 8
-        shell: powershell
-        run: |
-          foreach ($cap in @("Language.Basic~~~zh-TW~0.0.1.0", "Language.OCR~~~zh-TW~0.0.1.0")) {
-            Write-Host "Installing $cap"
-            try { Add-WindowsCapability -Online -Name $cap -ErrorAction Stop | Out-Null }
-            catch { Write-Host "  failed: $_" }
-          }
-          Get-WindowsCapability -Online -Name "Language.OCR*" |
-            Where-Object State -eq Installed | Select-Object -ExpandProperty Name
 
       - name: UIA — query worker completes and preserves provider results
         timeout-minutes: 1
@@ -900,26 +877,8 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p sister-capture --test windows_ocr -- --nocapture 2>&1 | tee ocr.log
-          # 測試綠了不代表中文驗到了——那正是這一段存在的理由。從 log 裡撈那
-          # 個記號，把幾種結果變成 run 摘要上看得見的顏色。
-          #
-          # **「沒驗到」那一則以前只有一種說法**：「這台 runner 沒有 zh-TW OCR
-          # 語言包」。而測試那邊當時只看得到「挑中了哪一個」，看不到「裝了哪些」
-          # ——於是那句話是猜的。它猜錯的那一種（裝了、我們沒挑到）現在由
-          # `windows_ocr.rs` 直接讓測試紅，走不到這裡；剩下這裡要分的是「一個
-          # 中文 OCR 都沒有」和「有中文、但不是繁中」，因為那兩種要做的事不同。
-          if grep -q 'SISTER-OCR-ZH: VERIFIED' ocr.log; then
-            echo "::notice title=中文 OCR 這一輪真的驗到了::語言包裝起來了，「中文會不會被逐字切開」有真實答案"
-          else
-            zh=$(sed -n 's/.*SISTER-OCR-ZH: SKIPPED .*[[:space:]]zh=\([^ ]*\).*/\1/p' ocr.log | head -1)
-            avail=$(sed -n 's/.*SISTER-OCR-ZH: SKIPPED .*[[:space:]]available=\([^ ]*\).*/\1/p' ocr.log | head -1)
-            case "$zh" in
-              ''|none)
-                echo "::warning title=中文 OCR 這一輪沒有被驗證::這台 runner 一個中文 OCR 語言都沒有（已安裝：${avail:-未知}）。英文那條管線驗過了，但「中文會不會被逐字切開」這一題這一輪沒有答案——那是這個產品的主要語言。真實答案只在實機上：docs/WINDOWS-CHECKLIST.md" ;;
-              *)
-                echo "::warning title=中文 OCR 這一輪沒有被驗證（而且這台 runner 有中文）::這台 runner 有 ${zh}，但沒有我們要的繁中 OCR（已安裝：${avail:-未知}）。簡中的辨識器讀繁中會掉字，所以這不算驗過。「中文會不會被逐字切開」這一輪一樣沒有答案：docs/WINDOWS-CHECKLIST.md" ;;
-            esac
-          fi
+          # 這台 runner 使用原有語言。繁中驗收在 windows_ocr，不接受 SKIPPED。
+          grep -E 'SISTER-OCR-ZH: (VERIFIED|SKIPPED)' ocr.log
 
       # 抓圖的耗時只能在真的 Windows 上量。--nocapture 讓那張表進 CI log，
       # 換一種抓法就換一組數字——這是目前唯一不靠 Ted 的機器就拿得到
@@ -2996,10 +2955,58 @@ jobs:
             ./scripts/windows-signing.ps1 -Action Cleanup -PlanPath $fixturePlan
           }
 
+  windows_ocr:
+    name: Windows — Traditional Chinese OCR
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Traditional Chinese OCR from verified Microsoft packages
+        shell: pwsh
+        run: ./scripts/install-zh-tw-ocr.ps1
+      - name: Require native Traditional Chinese recognition
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p sister-capture --test windows_ocr --locked -- --nocapture 2>&1 | tee ocr-zh.log
+          grep -F 'SISTER-OCR-ZH: VERIFIED' ocr-zh.log
+
+  windows_tray:
+    name: Windows — installed tray and CLI panel
+    needs: windows
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ai-sister-installer-x64
+      - uses: actions/download-artifact@v8
+        with:
+          name: ai-sister-desktop-x64
+      - run: python -m pip install pywinauto==0.6.9 pywin32==311
+      - name: Verify stop, release and CLI status on the installed desktop
+        shell: pwsh
+        run: |
+          $install = Join-Path $env:RUNNER_TEMP 'tray-smoke'
+          $exe = Join-Path $install 'sister-desktop.exe'
+          $proc = Start-Process ./AI-Sister-Setup.exe -ArgumentList @('/S','/NS',"/D=$install") -PassThru -Wait
+          if ($proc.ExitCode -or (Get-FileHash $exe).Hash -ne (Get-FileHash ./sister-desktop.exe).Hash) {
+            throw 'Unexpected installed desktop payload'
+          }
+          New-NetFirewallRule -DisplayName 'Offline desktop fixture' -Program $exe -Direction Outbound -Action Block
+          python -X utf8 -u scripts/check-windows-tray.py $exe
+
   # 打 tag 才發 release，這樣才有一個不用登入就能下載的連結。
   release:
     name: Release
-    needs: [linux, linux_preview, msrv, windows]
+    needs: [linux, linux_preview, msrv, windows, windows_tray, windows_ocr]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     # 同一個 tag 的 rerun 不能和原本那輪同時碰 release。後來排到的那輪會先

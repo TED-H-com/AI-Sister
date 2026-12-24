@@ -1199,12 +1199,10 @@ recorder lease 與 consent locked mutation 已納入自動測試；Windows regis
 - [ ] **輸入 hook**：`✓ 裝得上`。裝不上的話打字節奏那一路訊號會是空的。
 - [ ] **OCR**：`doctor` 會拿內建那張圖當場讀一次。讀不出字就是引擎裝了等於
       沒裝——這件事在 #15 上發生過一次。
-- [ ] **中文 OCR —— 這一條只有你驗得到**（alpha.36 加的）。CI 那台 runner
-      裝不上 `Language.OCR~~~zh-TW`（`Add-WindowsCapability` 每次都吃滿八分鐘
-      的 timeout），所以 Windows 會不會把中文逐字切成中間帶空格的本 期 應 繳 金 額，
-      這一題在 GitHub 上**從來沒有被回答過**——那正是搜尋中文永遠查不到東西的
-      形狀，而且沒有人會發現。CI 現在至少會在 run 摘要上掛一個黃色的
-      「中文 OCR 這一輪沒有被驗證」，但真實答案只在你這台機器上：
+- [ ] **繁體中文 OCR**。CI 的 Windows — Traditional Chinese OCR 工作在獨立的
+      Windows Server 2025 安裝繁中基本功能、字型和 OCR，驗證中文搜尋不會被字間空格拆散。
+      安裝包工作使用原有語言，該工作的 SKIPPED 不算繁中收據。要驗收目前這台 Windows，
+      在沒有設定 `SISTER_OCR_ZH_ABSENT` 的終端機執行下列測試。
 
       ```
       cargo test -p sister-capture --test windows_ocr -- --nocapture

@@ -68,7 +68,8 @@
               看原始碼 <span aria-hidden="true">↗</span>
             </a>
           </div>
-          <p class="release-line">__TAG__ · Windows 10+ · Ubuntu 24.04 X11 · macOS 14+ 尚無公開安裝檔 · Apache-2.0</p>
+          <p class="release-line"><a class="tour-link" href="#demo">看 3 分鐘示範 →</a></p>
+          <p class="release-line">__TAG__ · Windows 未簽署 · Windows 10+ · Ubuntu 24.04 X11 · macOS 14+ 尚無公開安裝檔 · Apache-2.0</p>
         </div>
 
         <div class="hero-product" aria-label="AI-Sister 產品介面預覽">
@@ -122,6 +123,118 @@
         <p><b>&lt;100ms</b><span>本機記憶檢索目標</span></p>
         <p><b>17</b><span>位離線角色</span></p>
         <p><b>544</b><span>段內建日常語音</span></p>
+      </section>
+
+      <section class="section" id="demo" aria-label="帳單重播示範">
+        <div class="tour" data-tour>
+          <header><strong>三分鐘示範</strong><span>模擬資料 · 節錄本機查詢結果</span></header>
+          <div aria-live="polite" aria-atomic="true">
+            <article>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 01 — 12</b>
+                <h3>找回一張帳單</h3><p>昨天看到的客服電話和應繳金額，今天還記得嗎？用同一份範例，看看哪些細節可以找回。</p></div>
+              <div class="tour-output"><code>bill-lookup.json</code><pre>00:00   chrome.exe
+00:16   keepassxc
+00:24   *netbank*
+00:32   code.exe
+00:52   slack.exe</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 02 — 12</b>
+                <h3>重播一分鐘</h3><p>這份測試資料已經有文字。重播讀取八個步驟，每半秒檢查一次，不擷取你的螢幕。</p></div>
+              <div class="tour-output"><code>sister replay scenarios/bill-lookup.json --interval-ms 500</code><pre>8 steps  /  60 s  /  500 ms
+
+00:00   chrome.exe
+        中華電信 客戶服務 - 帳單查詢</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 03 — 12</b>
+                <h3>留下原文</h3><p>第一筆記錄有兩個號碼。找得到電話還不夠，得回到原文才知道哪一個是客服。</p></div>
+              <div class="tour-output"><code>chrome.exe   /   frame #1</code><pre>中華電信 帳單查詢
+門號 0912-345-678
+本期應繳金額 NT$13,450
+繳費期限 2026/08/25
+客服專線 0800-080-123</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 04 — 12</b>
+                <h3>跳過敏感畫面</h3><p>第 16 秒切到密碼管理器，接著打開網路銀行。兩段都命中排除規則，只記下擋住的原因。</p></div>
+              <div class="tour-output"><code>sister stats</code><pre>00:16   excluded app: keepassxc
+00:24   excluded url: *netbank*</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 05 — 12</b>
+                <h3>找出兩個號碼</h3><p>用「電話」查詢，兩個結果都指向第一筆。搜尋結果保留原本的寫法，也列出標準化的號碼。</p></div>
+              <div class="tour-output"><code>sister query 電話</code><pre>+886800080123   0800-080-123
+↳ phone · chrome.exe · frame #1
+
++886912345678   0912-345-678
+↳ phone · chrome.exe · frame #1</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 06 — 12</b>
+                <h3>核對客服專線</h3><p>把搜尋結果和第一筆文字對照。0800 開頭的號碼旁寫著「客服專線」，另一個是門號。</p></div>
+              <div class="tour-output"><code>frame #1   /   chrome.exe</code><pre>客服專線   0800-080-123
+           ↑ Support
+
+門號       0912-345-678
+           ↑ Mobile</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 07 — 12</b>
+                <h3>查應繳金額</h3><p>同一張帳單還記了多少錢？查「金額」得到一筆事實和一筆原文，可以一起核對。</p></div>
+              <div class="tour-output"><code>sister query 金額 · 2.4 ms （本次本機查詢）</code><pre>TWD:13450    NT$13,450
+↳ money · chrome.exe · frame #1
+
+本期應繳金額 NT$13,450</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 08 — 12</b>
+                <h3>分清帳單和付款</h3><p>帳單只能證明當時顯示的金額。網銀畫面被排除，搜尋沒有結果，無法據此判斷是否已付款。</p></div>
+              <div class="tour-output"><code>sister query 網路銀行</code><pre>0 results
+
+1 × excluded url: *netbank*
+1 × excluded app: keepassxc</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 09 — 12</b>
+                <h3>回到寫程式的地方</h3><p>第 32 秒切回編輯器。用錯誤代碼找原文，就能回到當時的檔名和錯誤訊息。</p></div>
+              <div class="tour-output"><code>sister query E0308</code><pre>code.exe · db.rs - AI-Sister
+error[E0308]: mismatched types
+expected `i64`, found `u64`
+↳ ocr · frame #2</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 10 — 12</b>
+                <h3>看看留下多少</h3><p>重複的內容會折疊。這場重播留下四筆畫面記錄，只有文字，沒有截圖檔。</p></div>
+              <div class="tour-output"><code>sister stats</code><pre> 4   retained frames
+84   duplicates
+ 9   text chunks
+10   facts
+ 0 B image files</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 11 — 12</b>
+                <h3>只提醒一次</h3><p>另一個模擬情境。開啟公開看板和角色反應後，新的確認事件才提醒一次。再次看到同一筆時，角色保持安靜。</p></div>
+              <div class="tour-output"><code>LimitReset · CC BY 4.0 · 模擬事件</code><pre>公開看板剛確認一次 Codex 重置。這是全球產品公告，不是你的帳號額度。
+
+同一事件再次出現 → 0 則新提醒</pre></div>
+            </article>
+            <article hidden>
+              <div><b>AI-SISTER &nbsp; / &nbsp; 12 — 12</b>
+                <h3>親手重播</h3><p>在原始碼目錄用空白資料夾重播，再查金額。把最後的「金額」換成「電話」，就會看到兩個號碼。</p></div>
+              <div class="tour-output"><code>Terminal</code><pre>sister --data-dir ./demo replay scenarios/bill-lookup.json --interval-ms 500
+
+sister --data-dir ./demo query 金額</pre></div>
+            </article>
+          </div>
+          <div class="tour-controls">
+            <button type="button" data-play data-pause="暫停" data-restart="重播">播放</button>
+            <button type="button" data-prev aria-label="上一段">←</button>
+            <button type="button" data-next aria-label="下一段">→</button>
+            <input type="range" min="0" max="180" value="0" aria-label="播放位置（秒）" />
+            <output>0:00 / 3:00</output>
+          </div>
+        </div>
       </section>
 
       <section class="section memory-section" id="memory">
@@ -277,6 +390,14 @@
           <h2>記憶留在這台電腦。<br />每一扇門<span>分開開、隨時關。</span></h2>
         </div>
 
+        <details class="privacy-statement">
+          <summary>隱私宣言 · 哪些資料可能離開電腦？</summary>
+          <p>AI-Sister 不傳遙測或當機報告。開啟本機記錄後，OCR、視窗資訊和記憶保存在本機。保存截圖需要另外同意。排除規則看前景視窗，背景仍可能入鏡。</p>
+          <p>同意 CLI 解讀後，選定的 CLI 會收到問題、命中文字與出處，也可能收到背景理解所需的文字。它可能把資料傳給服務商。選用 Azure 朗讀時，每份新答案與手動重播都會傳送答案正文，可能含個人資料。</p>
+          <p>角色素材下載和公開重置看板只會讀取固定網址。本機台灣語音把文字交給這台電腦的語音服務。指定 Discord 通知的 watch 工作只送不含問題與畫面原文的狀態報告。</p>
+          <p>全停會擋下新活動。已送出的資料無法收回。從時間軸預覽並刪除一段記憶，另存的匯出檔仍會保留。<a href="https://github.com/TED-H-com/AI-Sister/blob/__TAG__/docs/PRIVACY.md">閱讀完整資料邊界 ↗</a></p>
+        </details>
+
         <div class="privacy-flow">
           <article>
             <span class="flow-number">1</span>
@@ -387,7 +508,7 @@
           <h2>裝好，授權，<span>然後問她。</span></h2>
         </div>
         <ol class="steps">
-          <li><span>01</span><div><b>下載安裝包</b><p>Windows 用 Setup；Ubuntu 24.04 X11 用 .deb。macOS 目前沒有公開安裝檔。</p></div></li>
+          <li><span>01</span><div><b>下載安裝包</b><p>Windows 用未簽署的 Setup；Ubuntu 24.04 X11 用 .deb。macOS 目前沒有公開安裝檔。</p></div></li>
           <li><span>02</span><div><b>選擇要開的同意</b><p>先開本機記錄；畫面保存與 CLI 解讀各自決定。</p></div></li>
           <li><span>03</span><div><b>開始問</b><p>「昨天我在做什麼？」每筆事實都附出處。</p></div></li>
         </ol>
@@ -397,7 +518,7 @@
             <p>Setup 內含桌面程式、CLI 與 WebView2 offline installer。</p>
           </article>
           <article class="platform-card">
-            <div><h3>Ubuntu 24.04 X11</h3><span class="platform-ready">可下載</span></div>
+            <div><h3>Ubuntu 24.04 X11 · Developer Preview</h3><span class="platform-ready">可下載</span></div>
             <p>.deb 內含桌面程式、CLI、AT-SPI 與本機 Tesseract。</p>
           </article>
           <article class="platform-card platform-macos">

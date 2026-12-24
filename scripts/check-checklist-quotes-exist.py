@@ -89,9 +89,7 @@ SOURCES = (
     "apps/desktop/src-tauri/src/**/*.rs",
     "apps/desktop/ui/*.js",
     "apps/desktop/ui/*.html",
-    # CI 那幾則 `::warning title=…` 也是清單叫他去對照的東西（第 81 行那句黃色
-    # 的「中文 OCR 這一輪沒有被驗證」就住在這裡）。掃註解裡的散文會讓某些句子
-    # 為了錯的理由過關，但 `.rs` 那幾份本來就整份掃，這裡沒有比較鬆。
+    # 清單裡也有要對照 CI 的訊息和驗收記號。
     ".github/workflows/*.yml",
 )
 
