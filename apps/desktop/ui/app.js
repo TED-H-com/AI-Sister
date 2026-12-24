@@ -4582,6 +4582,8 @@ globalThis.__TAURI__?.event
 
 globalThis.__TAURI__?.event
   ?.listen?.("usage-reset-reaction", (event) => {
+    // 全停中（含還沒確定是不是全停）不貼：全停前就排進佇列的那一句可能晚到。
+    if (masterStopPhase !== "clear") return;
     const line = event?.payload?.line;
     if (typeof line !== "string" || line === "" || !usageResetLine) return;
     usageResetLine.textContent = line;

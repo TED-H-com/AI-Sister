@@ -113,9 +113,10 @@ fn stop_requested(data_dir: &Path) -> bool {
         DirState::Absent => false,
         DirState::NotADir | DirState::Unreadable => true,
         DirState::Dir => {
+            // pending 先讀、完成 latch 後讀，理由寫在 [`state`]。
             !permanent_locks_usable(data_dir)
-                || decide_for(data_dir, switch_present(&switch_path(data_dir)))
                 || decide_for(data_dir, switch_present(&pending_path(data_dir)))
+                || decide_for(data_dir, switch_present(&switch_path(data_dir)))
                 || !activity_lock_is_uncontended(data_dir)
         }
     }
@@ -441,8 +442,12 @@ pub fn state(data_dir: &Path) -> State {
             if !permanent_locks_usable(data_dir) {
                 return State::Uncertain;
             }
-            let stopped = timestamp_path_state(&switch_path(data_dir));
+            // 先讀 pending，再讀完成 latch。engage 寫好 latch 才移除 pending，所以 pending
+            // 讀成不在之後再讀 latch，剛完成的全停一定讀得到（除非已經解除）。反過來讀，
+            // latch 在寫好之前讀、pending 在移除之後讀，兩個都讀成不在，排乾又剛放手，
+            // 剛完成的全停就被說成 Clear。
             let pending = timestamp_path_state(&pending_path(data_dir));
+            let stopped = timestamp_path_state(&switch_path(data_dir));
             match (stopped, pending) {
                 (Err(()), _) | (_, Err(())) => State::Uncertain,
                 (_, Ok(true)) => match open_existing_lock(data_dir, OWNER_LOCK) {
@@ -606,6 +611,37 @@ mod tests {
 
     fn temp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("sister-master-stop-{name}-{}", std::process::id()))
+    }
+
+    /// engage 先寫好完成 latch 才移除 pending。讀的一方要先讀 pending、再讀 latch：
+    /// 反過來的話，latch 在寫好之前讀、pending 在移除之後讀，剛完成的全停兩個都讀成
+    /// 不在。兩次讀中間插不進測試，所以數原始碼裡的先後。
+    #[test]
+    fn readers_look_at_pending_before_the_completion_latch() {
+        let source = include_str!("master_stop.rs").replace("\r\n", "\n");
+        let body = |name: &str| {
+            let start = [format!("fn {name}("), format!("fn {name}<")]
+                .iter()
+                .filter_map(|head| source.find(head.as_str()))
+                .min()
+                .unwrap_or_else(|| panic!("找不到 fn {name}"));
+            let rest = &source[start..];
+            rest[..rest.find("\n}\n").unwrap()].to_owned()
+        };
+        let engage = body("engage_with_pending_observer");
+        let latch = engage.find("create_new(true).open(&path)").unwrap();
+        let removal = engage.find("std::fs::remove_file(&pending)").unwrap();
+        assert!(latch < removal, "前提：engage 先寫 latch 再移除 pending");
+        for reader in ["state", "stop_requested"] {
+            let body = body(reader);
+            let pending = body
+                .find("&pending_path(data_dir)")
+                .unwrap_or_else(|| panic!("{reader}"));
+            let latch = body
+                .find("&switch_path(data_dir)")
+                .unwrap_or_else(|| panic!("{reader}"));
+            assert!(pending < latch, "{reader} 先讀 latch 才讀 pending");
+        }
     }
 
     #[test]

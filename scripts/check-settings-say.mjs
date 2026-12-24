@@ -29,6 +29,7 @@
  *   會暫停都問不到。
  */
 
+import { readdirSync } from "node:fs";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { domOf, fakeDocument, loader, read, watchNonsense } from "./fake-dom.mjs";
@@ -4607,6 +4608,597 @@ console.log("㊲ Usage 即時只在這次問過網路；磁碟回想要帶查到
         { a: three[i][1], b: three[j][1] },
       );
     }
+  }
+}
+
+console.log("㊲ᵇ Usage 只有他剛才那一下的回答才說「這次」；開頁、事件、補讀只說上次查到的時間");
+{
+  const lastSuccess = 1_757_644_836_000;
+  const stamp = "2025-09-12 02:40 UTC";
+  const live = {
+    enabled: true,
+    reaction_enabled: false,
+    stopped: false,
+    config_readable: true,
+    config_error: null,
+    fetch_error: null,
+    board_live: true,
+    products: [],
+    local_products: [],
+    last_success_unix_ms: lastSuccess,
+  };
+
+  // 事件觸發的重讀：原生端讀回存著的看板，一律是 cache。
+  const p = await open({
+    onUsageRefresh: () => ({ ...live, served_from: "cache" }),
+  });
+  p.setUsage({ ...live, served_from: "cache" });
+  await p.emit("usage-status-changed");
+  const readText = p.node("[data-usage-state]").textContent;
+  check(
+    "重讀回來的 cache 帶查到時間，不說「這次」",
+    readText.includes(stamp) && !readText.includes("這次") && !readText.includes("即時"),
+    readText,
+  );
+
+  // 他按下重新查詢，冷卻中原生端拿存著的那一份回答：這一下確實沒有送出 GET。
+  const queried = await p.act("[data-usage-refresh]");
+  const answerText = p.node("[data-usage-state]").textContent;
+  check(
+    "重新查詢的回答是 cache：說這次沒有送出 GET，也帶查到時間",
+    queried === true && answerText.includes("這次沒有送出 GET") && answerText.includes(stamp),
+    { queried, answerText },
+  );
+  check("兩句不是同一句", readText !== answerText, { readText, answerText });
+}
+
+{
+  // 開啟看板的那一筆存檔送了 GET；途中略過的事件在存檔回來後補讀，讀回來的是
+  // 存著的那一份（cache）。補讀畫上去之後不能說「這次沒有送出 GET」。
+  const lastSuccess = 1_757_644_836_000;
+  const h = await openHeldUsage();
+  const { p, held, readCount, text } = h;
+  h.publicBox.checked = true;
+  await p.act("[data-usage-public-enabled]", { event: "change" });
+  await p.emit("usage-status-changed");
+  const before = readCount();
+  held[0]?.ok();
+  // 原生端存回去的狀態檔：補讀讀回來的是 cache，查到時間就是這一筆存檔的 GET。
+  p.setUsage({
+    ...USAGE_OFF,
+    enabled: true,
+    served_from: "cache",
+    board_live: true,
+    products: [],
+    last_success_unix_ms: lastSuccess,
+  });
+  await tick();
+  check(
+    "前提：存檔回來之後補讀剛好一次",
+    readCount() === before + 1,
+    { reads: readCount() - before },
+  );
+  check(
+    "補讀畫的是存著的那一份：帶查到時間，不說這次沒有送出 GET",
+    text().includes("2025-09-12 02:40 UTC") && !text().includes("這次"),
+    text(),
+  );
+}
+
+{
+  // 看板已經開著、原生端還在冷卻，他改了角色反應：存檔的回答是存著的那一份（cache），
+  // 這一下沒有送出 GET。（打開看板那一下原生端一定連線，不在冷卻裡。）之後的事件補讀
+  // 扣住，先看回答自己那一句，再看補讀那一句。
+  const stamp = "2025-09-12 02:40 UTC";
+  const cached = {
+    ...USAGE_OFF,
+    enabled: true,
+    served_from: "cache",
+    board_live: true,
+    products: [],
+    last_success_unix_ms: 1_757_644_836_000,
+  };
+  const reacting = { ...cached, reaction_enabled: true, generation: 2 };
+  const reads = [];
+  let holdReads = false;
+  const p = await open({
+    onUsageSet: () => ({ ...reacting }),
+    onUsageRead: (read) =>
+      holdReads ? new Promise((resolve) => reads.push(() => resolve(read()))) : read(),
+  });
+  p.setUsage(cached);
+  await p.emit("usage-status-changed", { ...cached });
+  check(
+    "前提：卡上看板已經開著，角色反應關著",
+    p.node("[data-usage-public-enabled]").checked === true &&
+      p.node("[data-usage-reaction]").checked === false,
+  );
+  holdReads = true;
+  p.setUsage(reacting);
+  p.node("[data-usage-reaction]").checked = true;
+  const saved = await p.act("[data-usage-reaction]", { event: "change" });
+  const answerText = p.node("[data-usage-state]").textContent;
+  check(
+    "存檔的回答是 cache：說這次沒有送出 GET，也帶查到時間",
+    saved === true && answerText.includes("這次沒有送出 GET") && answerText.includes(stamp),
+    { saved, answerText },
+  );
+  // 背景查詢之後送來的畫面：比卡上新，所以重讀。
+  await p.emit("usage-status-changed", { ...reacting, generation: 3 });
+  check("前提：事件之後的補讀扣住了", reads.length === 1, { reads: reads.length });
+  reads.shift()();
+  await tick();
+  const readText = p.node("[data-usage-state]").textContent;
+  check(
+    "補讀畫的是存著的那一份：帶查到時間，不說這次",
+    readText.includes(stamp) && !readText.includes("這次"),
+    readText,
+  );
+  check("存檔的回答和補讀不是同一句", answerText !== readText, { answerText, readText });
+}
+
+console.log("㊲ᶜ 被全停作廢的那一趟晚回來：不畫回運作中，重新查詢也不會又能按");
+{
+  const live = {
+    ...USAGE_OFF,
+    enabled: true,
+    served_from: "cache",
+    board_live: true,
+    products: [],
+    last_success_unix_ms: 1_757_644_836_000,
+  };
+  const stopped = { ...live, stopped: true, served_from: "stopped", generation: 2 };
+  const voided = { ...live, generation: 0, fetch_error: "查詢在全停或設定變更時作廢，結果沒有留下" };
+  for (const order of ["全停先畫上去", "作廢先到"]) {
+    let answer = null;
+    const reads = [];
+    let holdReads = false;
+    const p = await open({
+      onUsageRefresh: () => new Promise((resolve) => (answer = resolve)),
+      onUsageRead: (read) =>
+        holdReads ? new Promise((resolve) => reads.push(() => resolve(read()))) : read(),
+    });
+    p.setUsage(live);
+    await p.emit("usage-status-changed");
+    if (order === "全停先畫上去") {
+      // 按下之前送出的那次重讀晚回來，帶回全停的樣子；被作廢的那一趟比它更晚。
+      holdReads = true;
+      await p.emit("usage-status-changed");
+    }
+    const clicked = await p.act("[data-usage-refresh]");
+    check(
+      `${order}：前提：重新查詢送出了，回答還沒回來`,
+      clicked === true && typeof answer === "function",
+      { clicked },
+    );
+    p.setUsage(stopped);
+    if (order === "全停先畫上去") {
+      reads.shift()();
+      await tick();
+      check(
+        `${order}：前提：全停已經畫上去`,
+        p.node("[data-usage-state]").textContent.includes("全停中"),
+        p.node("[data-usage-state]").textContent,
+      );
+      answer({ ...voided });
+      await tick();
+    } else {
+      // 原生端交出全停的樣子（事件帶著它），被作廢的那一趟才回來。回答之後的補讀
+      // 扣住，先看回答那一句。
+      await p.emit("usage-status-changed", { ...stopped });
+      holdReads = true;
+      answer({ ...voided });
+      await tick();
+      const voidedText = p.node("[data-usage-state]").textContent;
+      check(
+        `${order}：前提：不比畫過的舊，照畫：作廢的那一趟說它作廢了`,
+        voidedText.includes("這次沒查到") && voidedText.includes("作廢"),
+        voidedText,
+      );
+      check(`${order}：途中送到的是全停，回答之後補讀`, reads.length === 1, { reads: reads.length });
+      reads.shift()?.();
+      await tick();
+    }
+    const text = p.node("[data-usage-state]").textContent;
+    check(`${order}：最後畫的是全停`, text.includes("全停中") && !text.includes("作廢"), text);
+    check(`${order}：全停中重新查詢按不下去`, p.node("[data-usage-refresh]").disabled === true);
+  }
+}
+
+console.log("㊲ᵈ 他那一下自己的回聲不重讀：回答那一句留在卡上");
+{
+  const stamp = "2025-09-12 02:40 UTC";
+  const cached = {
+    ...USAGE_OFF,
+    enabled: true,
+    served_from: "cache",
+    board_live: true,
+    products: [],
+    last_success_unix_ms: 1_757_644_836_000,
+  };
+  const reads = (p) => calls(p, "usage_status_read").length;
+  for (const order of ["回聲先到", "回答先到"]) {
+    // 重新查詢：原生端在交回答之前先把同一份當事件送出去；兩條路誰先到不一定。
+    let answer = null;
+    const p = await open({ onUsageRefresh: () => new Promise((resolve) => (answer = resolve)) });
+    p.setUsage(cached);
+    await p.emit("usage-status-changed");
+    const before = reads(p);
+    await p.act("[data-usage-refresh]");
+    if (order === "回聲先到") {
+      await p.emit("usage-status-changed", { ...cached });
+      answer({ ...cached });
+    } else {
+      answer({ ...cached });
+      await tick();
+      await p.emit("usage-status-changed", { ...cached });
+    }
+    await tick();
+    const text = p.node("[data-usage-state]").textContent;
+    check(
+      `重新查詢、${order}：回答那一句留著，沒有另外重讀`,
+      text.includes("這次沒有送出 GET") && text.includes(stamp) && reads(p) === before,
+      { text, reads: reads(p) - before },
+    );
+  }
+  for (const order of ["回聲先到", "回答先到"]) {
+    // 存檔：看板已經開著、還在冷卻，他改了角色反應。同一份畫面同時當事件和回答交出來，
+    // 兩條路誰先到不一定。
+    let finish = null;
+    const reacting = { ...cached, reaction_enabled: true, generation: 2 };
+    const p = await open({
+      onUsageSet: () => new Promise((resolve) => (finish = () => resolve({ ...reacting }))),
+    });
+    p.setUsage(cached);
+    await p.emit("usage-status-changed", { ...cached });
+    const before = reads(p);
+    p.setUsage(reacting);
+    p.node("[data-usage-reaction]").checked = true;
+    await p.act("[data-usage-reaction]", { event: "change" });
+    if (order === "回聲先到") {
+      await p.emit("usage-status-changed", { ...reacting });
+      finish();
+    } else {
+      finish();
+      await tick();
+      await p.emit("usage-status-changed", { ...reacting });
+    }
+    await tick();
+    const text = p.node("[data-usage-state]").textContent;
+    check(
+      `存檔、${order}：回答那一句留著，沒有另外重讀`,
+      text.includes("這次沒有送出 GET") && reads(p) === before,
+      { text, reads: reads(p) - before },
+    );
+  }
+  {
+    // 途中送到的是別的畫面（別的視窗存了設定）：回來之後照樣補讀。
+    let answer = null;
+    const p = await open({ onUsageRefresh: () => new Promise((resolve) => (answer = resolve)) });
+    p.setUsage(cached);
+    await p.emit("usage-status-changed");
+    const before = reads(p);
+    await p.act("[data-usage-refresh]");
+    const other = { ...cached, local_sessions_enabled: true, local_sessions_dir: "D:\\codex" };
+    p.setUsage(other);
+    await p.emit("usage-status-changed", { ...other });
+    check("途中送到的事件先不讀", reads(p) === before, { reads: reads(p) - before });
+    answer({ ...cached });
+    await tick();
+    check(
+      "回答之後補讀一次，畫的是後來那一份",
+      reads(p) === before + 1 && p.node("[data-usage-local-dir]").value === "D:\\codex",
+      { reads: reads(p) - before, dir: p.node("[data-usage-local-dir]").value },
+    );
+  }
+}
+
+console.log("㊲ᵉ 全停與解除全停沒有伴著用量事件：卡上對不上才重讀");
+{
+  const live = {
+    ...USAGE_OFF,
+    enabled: true,
+    served_from: "cache",
+    board_live: true,
+    products: [],
+    last_success_unix_ms: 1_757_644_836_000,
+  };
+  const stopped = { ...live, stopped: true, served_from: "stopped" };
+  const reads = (p) => calls(p, "usage_status_read").length;
+  const state = (p) => p.node("[data-usage-state]").textContent;
+  {
+    const p = await open();
+    p.setUsage(live);
+    await p.emit("usage-status-changed");
+    check("前提：卡上是運作中的看板", !state(p).includes("全停中"), state(p));
+    let before = reads(p);
+    await p.emit("master-stop-changed", "clear");
+    check("狀態和卡上一樣（沒有全停）：不重讀", reads(p) === before, { reads: reads(p) - before });
+
+    // 系統匣按下全停：先到的只有全停的狀態，沒有用量事件。
+    p.setUsage(stopped);
+    before = reads(p);
+    await p.emit("master-stop-changed", "stopping");
+    check(
+      "全停了、卡上還是運作中：重讀一次，畫成全停中",
+      reads(p) === before + 1 && state(p).includes("全停中"),
+      { reads: reads(p) - before, text: state(p) },
+    );
+    check("全停中重新查詢按不下去", p.node("[data-usage-refresh]").disabled === true);
+    before = reads(p);
+    await p.emit("master-stop-changed", "stopped");
+    await p.emit("master-stop-changed", "uncertain");
+    check("卡上已經是全停中：排乾完成與讀不懂都不再重讀", reads(p) === before, {
+      reads: reads(p) - before,
+    });
+
+    // 解除全停：同樣只有狀態。
+    p.setUsage(live);
+    before = reads(p);
+    await p.emit("master-stop-changed", "clear");
+    check(
+      "解除了、卡上還是全停中：重讀一次，重新查詢又能按",
+      reads(p) === before + 1 &&
+        !state(p).includes("全停中") &&
+        p.node("[data-usage-refresh]").disabled === false,
+      { reads: reads(p) - before, text: state(p) },
+    );
+    before = reads(p);
+    await p.emit("master-stop-changed", "clear");
+    check("系統匣每 5 秒再送一次同樣的狀態：不重讀", reads(p) === before, {
+      reads: reads(p) - before,
+    });
+
+    p.setUsage(stopped);
+    before = reads(p);
+    for (const odd of [null, "", "paused", 1, { phase: "stopping" }]) {
+      await p.emit("master-stop-changed", odd);
+    }
+    check("認不得的狀態不當成全停，也不重讀", reads(p) === before && !state(p).includes("全停中"), {
+      reads: reads(p) - before,
+      text: state(p),
+    });
+  }
+  {
+    // 存檔途中按下全停：等存檔回來再讀，讀到的是全停。
+    let finish = null;
+    const p = await open({
+      onUsageSet: (_arg, store) =>
+        new Promise((resolve) => (finish = () => resolve(store()))),
+    });
+    p.setUsage(live);
+    await p.emit("usage-status-changed");
+    const before = reads(p);
+    p.node("[data-usage-reaction]").checked = true;
+    await p.act("[data-usage-reaction]", { event: "change" });
+    check("前提：存檔送出了，還沒回來", typeof finish === "function");
+    p.setUsage(stopped);
+    await p.emit("master-stop-changed", "stopping");
+    check("存檔途中先不讀", reads(p) === before, { reads: reads(p) - before });
+    finish();
+    await tick();
+    await tick();
+    check(
+      "存檔回來之後補讀一次，畫的是全停中",
+      reads(p) === before + 1 && state(p).includes("全停中"),
+      { reads: reads(p) - before, text: state(p) },
+    );
+  }
+}
+
+console.log("㊲ᶠ 設定頁聽的事件，capability 真的准它聽");
+{
+  // 上面每一段都用假的 listen 送事件。真的 WebView 裡，listen 是 core:event 的指令，
+  // 受 ACL 管：視窗的 capability 沒有准，listen 會被拒絕，而這一頁的 `.catch` 把拒絕
+  // 吞掉——畫面不報錯，只是永遠收不到。所以從 capability 檔案本身問。
+  const CAPABILITIES = resolve(UI, "../src-tauri/capabilities");
+  const capabilities = readdirSync(CAPABILITIES)
+    .filter((name) => name.endsWith(".json"))
+    .map((name) => ({ name, ...JSON.parse(read(join(CAPABILITIES, name))) }));
+  const LISTENS = new Set(["core:default", "core:event:default", "core:event:allow-listen"]);
+  const grantsListen = (label) =>
+    capabilities
+      .filter((c) => (c.windows ?? []).includes(label))
+      .flatMap((c) => c.permissions ?? [])
+      .some((perm) => LISTENS.has(typeof perm === "string" ? perm : perm?.identifier));
+  const listenCalls = (source) => (source.match(/\.listen(?:\?\.)?\(/g) ?? []).length;
+  check("前提：讀到 capability 檔", capabilities.length >= 3, capabilities.map((c) => c.name));
+  check(
+    "前提：桌寵那一扇准聽（同一支判斷，對的那一面）",
+    grantsListen("pet"),
+    capabilities.map((c) => c.name),
+  );
+  check("前提：認不得的視窗不准聽（同一支判斷，錯的那一面）", !grantsListen("no-such-window"));
+  check('前提：設定視窗的 label 是 "settings"', /const SETTINGS: &str = "settings";/.test(MAIN));
+  const settingsListens = listenCalls(read(SRC));
+  check("前提：設定頁真的有在聽事件", settingsListens >= 5, { settingsListens });
+  check("設定視窗的 capability 准它 listen", grantsListen("settings"), capabilities.map((c) => c.name));
+  // 另外三扇今天沒有在聽。哪天開始聽，這裡會紅，提醒 capability 跟著加。
+  for (const [file, label] of [
+    ["timeline.js", "timeline"],
+    ["onboarding.js", "onboarding"],
+    ["metrics.js", "metrics"],
+  ]) {
+    const calls = listenCalls(read(join(UI, file)));
+    check(`${file} 沒有聽事件，或它的視窗准它聽`, calls === 0 || grantsListen(label), {
+      calls,
+    });
+  }
+}
+
+console.log("㊲ᵍ 全停一發出，重新查詢鈕當場停用；解除全停等重讀畫出沒停才恢復");
+{
+  const live = {
+    ...USAGE_OFF,
+    enabled: true,
+    served_from: "cache",
+    board_live: true,
+    products: [],
+    last_success_unix_ms: 1_757_644_836_000,
+  };
+  const stopped = { ...live, stopped: true, served_from: "stopped" };
+  const state = (p) => p.node("[data-usage-state]").textContent;
+  const button = (p) => p.node("[data-usage-refresh]");
+  const reads = [];
+  let holdReads = false;
+  let finish = null;
+  const p = await open({
+    onUsageSet: (_arg, store) => new Promise((resolve) => (finish = () => resolve(store()))),
+    onUsageRead: (read) =>
+      holdReads ? new Promise((resolve) => reads.push(() => resolve(read()))) : read(),
+  });
+  p.setUsage(live);
+  await p.emit("usage-status-changed");
+  check("前提：卡上是運作中的看板，重新查詢能按", button(p).disabled === false, state(p));
+
+  // 存檔途中按下全停：重讀等存檔回來，鈕不等。
+  p.node("[data-usage-reaction]").checked = true;
+  await p.act("[data-usage-reaction]", { event: "change" });
+  check("前提：存檔送出了，還沒回來", typeof finish === "function");
+  p.setUsage(stopped);
+  await p.emit("master-stop-changed", "stopping");
+  check(
+    "存檔途中全停：卡上還沒重讀，重新查詢已經按不下去",
+    button(p).disabled === true && !state(p).includes("全停中"),
+    { disabled: button(p).disabled, text: state(p) },
+  );
+  finish();
+  await tick();
+  await tick();
+  check(
+    "存檔回來補讀之後畫成全停中，鈕還是停用",
+    state(p).includes("全停中") && button(p).disabled === true,
+    state(p),
+  );
+
+  // 全停中送來一份沒停的舊畫面：卡上照畫，鈕照系統匣的狀態停用，下一次狀態再重讀。
+  p.setUsage(live);
+  await p.emit("usage-status-changed", { ...live, generation: 7 });
+  check(
+    "全停中畫上一份沒停的舊畫面：重新查詢還是按不下去",
+    !state(p).includes("全停中") && button(p).disabled === true,
+    { disabled: button(p).disabled, text: state(p) },
+  );
+  p.setUsage(stopped);
+  await p.emit("master-stop-changed", "stopped");
+  check("下一次全停狀態送到：重讀，畫回全停中", state(p).includes("全停中"), state(p));
+
+  // 解除全停：卡上還是全停中，重讀扣著的時候鈕不恢復；重讀畫出沒停才恢復。
+  holdReads = true;
+  p.setUsage(live);
+  await p.emit("master-stop-changed", "clear");
+  check(
+    "解除全停、重讀還沒回來：卡上還是全停中，鈕還停用",
+    reads.length === 1 && state(p).includes("全停中") && button(p).disabled === true,
+    { reads: reads.length, disabled: button(p).disabled, text: state(p) },
+  );
+  reads.shift()();
+  await tick();
+  check(
+    "重讀畫出沒停之後，重新查詢又能按",
+    !state(p).includes("全停中") && button(p).disabled === false,
+    { disabled: button(p).disabled, text: state(p) },
+  );
+}
+
+console.log("㊲ʰ 重新查詢一次只跑一趟，路上那一趟回來之前按不下去");
+{
+  const live = {
+    ...USAGE_OFF,
+    enabled: true,
+    served_from: "cache",
+    board_live: true,
+    products: [],
+    last_success_unix_ms: 1_757_644_836_000,
+  };
+  const answers = [];
+  const p = await open({
+    onUsageRefresh: () => new Promise((resolve) => answers.push(resolve)),
+  });
+  const button = p.node("[data-usage-refresh]");
+  p.setUsage(live);
+  await p.emit("usage-status-changed");
+  const clicked = await p.act("[data-usage-refresh]");
+  check(
+    "前提：第一趟送出了，還沒回來",
+    clicked === true && calls(p, "usage_public_status_refresh").length === 1,
+  );
+  check("路上有一趟：重新查詢按不下去", button.disabled === true);
+  // 繞過停用的鈕直接再叫一次：還是只有那一趟。
+  for (const fn of button.handlers.click ?? []) fn({ isTrusted: true });
+  await tick();
+  check(
+    "路上有一趟時再按，不送第二趟",
+    calls(p, "usage_public_status_refresh").length === 1,
+    { refreshes: calls(p, "usage_public_status_refresh").length },
+  );
+  answers.shift()({ ...live, served_from: "network", board_live: true });
+  await tick();
+  check(
+    "回來之後畫上回答，重新查詢又能按",
+    p.node("[data-usage-state]").textContent.includes("即時結果") && button.disabled === false,
+    { text: p.node("[data-usage-state]").textContent, disabled: button.disabled },
+  );
+  await p.act("[data-usage-refresh]");
+  check(
+    "回來之後再按，送得出下一趟",
+    calls(p, "usage_public_status_refresh").length === 2,
+    { refreshes: calls(p, "usage_public_status_refresh").length },
+  );
+  answers.shift()?.(new Promise((_, reject) => reject(new Error("逾時"))));
+  await tick();
+  await tick();
+  check(
+    "沒查到也放開：說沒查到，重新查詢又能按",
+    p.node("[data-usage-state]").textContent.includes("公開看板沒有查到：逾時") &&
+      button.disabled === false,
+    { text: p.node("[data-usage-state]").textContent, disabled: button.disabled },
+  );
+}
+
+console.log("㊲ⁱ 沒存好那句和讀不出設定那句在卡上時，全停中也要說");
+{
+  const stopped = { ...USAGE_OFF, enabled: true, stopped: true, served_from: "stopped" };
+  {
+    const p = await open({
+      onUsageSet: () => Promise.reject(new Error("寫不進去")),
+    });
+    p.setUsage(stopped);
+    await p.emit("usage-status-changed");
+    p.node("[data-usage-reaction]").checked = true;
+    await p.act("[data-usage-reaction]", { event: "change" });
+    await tick();
+    const text = p.node("[data-usage-state]").textContent;
+    check(
+      "全停中存檔沒存好：沒存好那句和全停中都在",
+      text.includes("用量設定沒有存好：寫不進去") && text.includes("全停中"),
+      text,
+    );
+  }
+  {
+    const p = await open();
+    p.setUsage({ ...stopped, config_readable: false, config_error: "用量設定讀不出來：壞掉" });
+    await p.emit("usage-status-changed");
+    const text = p.node("[data-usage-state]").textContent;
+    check(
+      "全停中讀不出設定：讀不出那句和全停中都在",
+      text.includes("用量設定讀不出來：壞掉") && text.includes("全停中"),
+      text,
+    );
+  }
+  {
+    const p = await open({ onUsageSet: () => Promise.reject(new Error("寫不進去")) });
+    p.setUsage({ ...stopped, stopped: false, served_from: "cache" });
+    await p.emit("usage-status-changed");
+    p.node("[data-usage-reaction]").checked = true;
+    await p.act("[data-usage-reaction]", { event: "change" });
+    await tick();
+    const text = p.node("[data-usage-state]").textContent;
+    check(
+      "沒停的時候存檔沒存好：只有沒存好那句，不說全停中",
+      text.includes("用量設定沒有存好：寫不進去") && !text.includes("全停中"),
+      text,
+    );
   }
 }
 
