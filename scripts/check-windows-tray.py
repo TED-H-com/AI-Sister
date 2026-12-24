@@ -70,14 +70,16 @@ def controls(win):
 def verify():
     window("tray_icon_app")
     pet = find_window("AI-Sister")
+    until(lambda: "就她" in controls(pet), "first-run persona")
     def launch():
         current = controls(pet)
         for name in ("就她", "不同意", "收起"):
             if name in current:
+                print("first run", name, flush=True)
                 current[name].invoke()
                 time.sleep(0.35)
                 return None
-        return next((item for label, item in current.items() if "CLI 登入與用量" in label), None)
+        return next((item for label, item in current.items() if label == "CLI 登入與用量"), None)
     try:
         toggle = until(launch, "CLI panel")
         toggle.click_input()
