@@ -29802,7 +29802,11 @@ pub mod record {
         /// 一天的圖額度照這段的速度撐多久（秒）。`None` = 沒被夾住。
         fn budget_lasts_secs(&self) -> Option<f64> {
             let (raw, capped) = (self.images_raw?, self.images?);
-            (raw > capped && capped > 0.0).then(|| capped / raw * 86_400.0)
+            if raw > capped && capped > 0.0 {
+                Some(capped / raw * 86_400.0)
+            } else {
+                None
+            }
         }
     }
 
@@ -30114,7 +30118,11 @@ pub mod record {
     /// newtype，呼叫端不能把 CPU 秒數或別的 `f64` 對調進來。
     #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     fn bytes_per_day_at(elapsed: FootprintElapsedSecs, bytes: u64) -> Option<f64> {
-        (elapsed.0 >= 60.0).then(|| bytes as f64 / elapsed.0 * 86_400.0)
+        if elapsed.0 >= 60.0 {
+            Some(bytes as f64 / elapsed.0 * 86_400.0)
+        } else {
+            None
+        }
     }
 
     /// Windows 這一層只負責印已經排好的字；快照、來源接線與每日換算都在
@@ -31462,6 +31470,7 @@ pub mod record {
         /// 每日外推的 60 秒門檻與分母都用凍結值，不會被收尾診斷拖長。
         #[test]
         fn frozen_elapsed_time_controls_the_daily_projection() {
+            assert_eq!(bytes_per_day_at(FootprintElapsedSecs(0.0), 60), None);
             assert_eq!(bytes_per_day_at(FootprintElapsedSecs(59.999), 60), None);
             assert_eq!(
                 bytes_per_day_at(FootprintElapsedSecs(60.0), 60),
@@ -31835,6 +31844,13 @@ pub mod record {
                 "半小時上下才對，算出來是 {:.0} 分鐘",
                 secs / 60.0
             );
+        }
+
+        #[test]
+        fn no_image_bytes_have_no_budget_deadline() {
+            let p =
+                DiskProjection::clamp(0.0, Some(0.0), ImageBudgetBytes::from_raw_bytes(CAP_250MB));
+            assert_eq!(p.budget_lasts_secs(), None);
         }
 
         /// 沒撞到門就不要亂夾，也不要多印一句警告。
